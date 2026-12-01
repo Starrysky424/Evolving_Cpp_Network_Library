@@ -1,13 +1,18 @@
+
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <iostream>
 #include <thread>
 
 int main() {
+    constexpr int SERVER_PORT = 8080;
+
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (sockfd == -1) {
@@ -17,30 +22,68 @@ int main() {
 
     sockaddr_in server_addr{};
     server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(8080);
-    inet_pton(AF_INET, "127.0.0.1", &server_addr.sin_addr);
+    server_addr.sin_port = htons(SERVER_PORT);
 
-    if (connect(sockfd, (sockaddr *)&server_addr, sizeof(server_addr)) == -1) {
+    if (inet_pton(AF_INET, "127.0.0.1", &server_addr.sin_addr) != 1) {
+        std::cerr << "Invalid server address\n";
+        close(sockfd);
+        return 1;
+    }
+
+    if (connect(sockfd, reinterpret_cast<sockaddr*>(&server_addr), sizeof(server_addr)) == -1) {
         perror("connect");
         close(sockfd);
         return 1;
     }
 
-    std::cout << "连接成功，开始空闲等待 70 秒..." << std::endl;
+    std::cout << "[IdleTimeout] Connected. Waiting for 70 seconds..." << std::endl;
 
+    // 服务端超时阈值为 60 秒，每 5 秒检查一次。
+    // 等待 70 秒，确保服务端有机会执行超时清理。
     std::this_thread::sleep_for(std::chrono::seconds(70));
 
+    pollfd pfd{};
+    pfd.fd = sockfd;
+    pfd.events = POLLIN | POLLHUP;
+
+    int poll_result;
+
+    do {
+        poll_result = poll(&pfd, 1, 5000);
+    } while (poll_result == -1 && errno == EINTR);
+
+    if (poll_result == -1) {
+        perror("poll");
+        close(sockfd);
+        return 1;
+    }
+
+    if (poll_result == 0) {
+        std::cerr << "[IdleTimeout] Timeout: server did not close connection" << std::endl;
+        close(sockfd);
+        return 1;
+    }
+
     char buffer[1024];
-    ssize_t n = recv(sockfd, buffer, sizeof(buffer), 0);
+
+    ssize_t n;
+
+    do {
+        n = recv(sockfd, buffer, sizeof(buffer), 0);
+    } while (n == -1 && errno == EINTR);
 
     if (n == 0) {
-        std::cout << "服务器已关闭连接，Idle Timeout 测试通过" << std::endl;
-    } else if (n == -1) {
-        perror("recv");
+        std::cout << "[IdleTimeout] Server closed idle connection. Passed." << std::endl;
+        close(sockfd);
+        return 0;
+    }
+
+    if (n > 0) {
+        std::cerr << "[IdleTimeout] Unexpected data received: " << n << " bytes" << std::endl;
     } else {
-        std::cout << "收到服务器数据：" << n << " 字节" << std::endl;
+        perror("recv");
     }
 
     close(sockfd);
-    return 0;
+    return 1;
 }
