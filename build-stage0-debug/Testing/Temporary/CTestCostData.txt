@@ -1,6 +1,6 @@
-buffer 1 0.00220475
-decoder 1 0.00193771
-connection_manager 1 0.00413455
-event_loop 1 0.204879
-server_integration 1 70.0137
+buffer 2 0.00105546
+decoder 2 0.00117739
+connection_manager 2 0.001116
+event_loop 2 0.1027
+server_integration 2 32.5241
 ---

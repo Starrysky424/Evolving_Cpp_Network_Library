@@ -6,13 +6,59 @@
 
 #include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <iostream>
 #include <thread>
 
-int main() {
-    constexpr int SERVER_PORT = 8080;
+namespace {
 
+constexpr int SERVER_PORT = 8080;
+constexpr int ALIVE_CHECK_SECONDS = 10;
+constexpr int FINAL_WAIT_SECONDS = 60;
+
+bool wait_for_server_close(int sockfd, int timeout_ms) {
+    pollfd pfd{};
+    pfd.fd = sockfd;
+    pfd.events = POLLIN | POLLHUP;
+
+    int result;
+
+    do {
+        result = poll(&pfd, 1, timeout_ms);
+    } while (result == -1 && errno == EINTR);
+
+    if (result == -1) {
+        perror("poll");
+        return false;
+    }
+
+    if (result == 0) {
+        return false;
+    }
+
+    char buffer[1024];
+
+    ssize_t n;
+
+    do {
+        n = recv(sockfd, buffer, sizeof(buffer), 0);
+    } while (n == -1 && errno == EINTR);
+
+    if (n == 0) {
+        return true;
+    }
+
+    if (n > 0) {
+        std::cerr << "[IdleTimeout] Unexpected data received: " << n << " bytes\n";
+    } else {
+        perror("recv");
+    }
+
+    return false;
+}
+
+}  // namespace
+
+int main() {
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (sockfd == -1) {
@@ -36,11 +82,10 @@ int main() {
         return 1;
     }
 
-    std::cout << "[IdleTimeout] Connected. Waiting for 70 seconds..." << std::endl;
+    std::cout << "[IdleTimeout] Connected.\n";
 
-    // 服务端超时阈值为 60 秒，每 5 秒检查一次。
-    // 等待 70 秒，确保服务端有机会执行超时清理。
-    std::this_thread::sleep_for(std::chrono::seconds(70));
+    // 第一步：确认连接没有被服务端提前关闭。
+    std::cout << "[IdleTimeout] Checking connection after 10 seconds...\n";
 
     pollfd pfd{};
     pfd.fd = sockfd;
@@ -49,7 +94,7 @@ int main() {
     int poll_result;
 
     do {
-        poll_result = poll(&pfd, 1, 5000);
+        poll_result = poll(&pfd, 1, ALIVE_CHECK_SECONDS * 1000);
     } while (poll_result == -1 && errno == EINTR);
 
     if (poll_result == -1) {
@@ -58,32 +103,27 @@ int main() {
         return 1;
     }
 
-    if (poll_result == 0) {
-        std::cerr << "[IdleTimeout] Timeout: server did not close connection" << std::endl;
+    if (poll_result > 0) {
+        std::cerr << "[IdleTimeout] Connection closed or became readable too early\n";
         close(sockfd);
         return 1;
     }
 
-    char buffer[1024];
+    std::cout << "[IdleTimeout] Connection is still alive.\n";
 
-    ssize_t n;
+    // 第二步：继续等待，确认超过服务端空闲超时阈值后连接关闭。
+    std::cout << "[IdleTimeout] Waiting for idle timeout...\n";
 
-    do {
-        n = recv(sockfd, buffer, sizeof(buffer), 0);
-    } while (n == -1 && errno == EINTR);
+    constexpr int FINAL_WAIT_MS = FINAL_WAIT_SECONDS * 1000;
 
-    if (n == 0) {
-        std::cout << "[IdleTimeout] Server closed idle connection. Passed." << std::endl;
+    if (!wait_for_server_close(sockfd, FINAL_WAIT_MS)) {
+        std::cerr << "[IdleTimeout] Server did not close idle connection\n";
         close(sockfd);
-        return 0;
+        return 1;
     }
 
-    if (n > 0) {
-        std::cerr << "[IdleTimeout] Unexpected data received: " << n << " bytes" << std::endl;
-    } else {
-        perror("recv");
-    }
+    std::cout << "[IdleTimeout] Server closed idle connection. Passed.\n";
 
     close(sockfd);
-    return 1;
+    return 0;
 }

@@ -20,7 +20,7 @@ function(add_network_test target_name source_file)
     )
 endfunction()
 
-# 独立单元测试
+# 单元测试
 add_network_test(test_buffer
     test_buffer.cpp
 )
@@ -37,7 +37,11 @@ add_network_test(test_event_loop
     test_event_loop.cpp
 )
 
-# 服务端集成测试程序
+add_network_test(test_epoll_poller
+    test_epoll_poller.cpp
+)
+
+# 集成测试程序
 add_network_test(test_idle_timeout
     test_idle_timeout.cpp
 )
@@ -46,7 +50,7 @@ add_network_test(test_connection_half_close
     test_connection_half_close.cpp
 )
 
-# 注册独立测试
+# 注册单元测试
 add_test(
     NAME buffer
     COMMAND test_buffer
@@ -67,11 +71,17 @@ add_test(
     COMMAND test_event_loop
 )
 
+add_test(
+    NAME epoll_poller
+    COMMAND test_epoll_poller
+)
+
 set_tests_properties(
     buffer
     decoder
     connection_manager
     event_loop
+    epoll_poller
     PROPERTIES
         TIMEOUT 10
 )
@@ -83,9 +93,6 @@ if(NOT BASH_EXECUTABLE)
     message(FATAL_ERROR "Bash is required to run server integration tests")
 endif()
 
-# 一个脚本启动服务端并依次执行：
-# 1. half-close
-# 2. idle-timeout
 add_test(
     NAME server_integration
     COMMAND
@@ -96,7 +103,6 @@ add_test(
         $<TARGET_FILE:test_idle_timeout>
 )
 
-# 集成测试独占 8080 端口，避免与其他测试并行冲突
 set_tests_properties(
     server_integration
     PROPERTIES
