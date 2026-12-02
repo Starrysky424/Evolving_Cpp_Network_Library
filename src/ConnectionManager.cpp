@@ -69,7 +69,8 @@ void ConnectionManager::add_connection(int fd) {
 
     try {
         if (poller_ != nullptr) {
-            poller_->add_fd(fd);
+            Connection* conn = it->second.get();
+            poller_->add_fd(fd, conn->events());
         }
     } catch (...) {
         // 注册失败，销毁 Connection 并关闭 fd。

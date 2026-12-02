@@ -1,3 +1,4 @@
+
 #pragma once
 
 #include "Config.h"
@@ -14,11 +15,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
 class EventLoop {
 public:
-    using ClientMessageCallback = std::function<void(Connection &, const std::string &)>;
-    EventLoop(Config &config);
+    using ClientMessageCallback = std::function<void(Connection&, const std::string&)>;
+
+    EventLoop(Config& config);
     ~EventLoop();
+
     void run();
 
     void set_message_callback(ClientMessageCallback callback);
@@ -31,18 +35,17 @@ public:
     TimerQueue::TimerId runEvery(std::chrono::milliseconds interval, TimerQueue::TimerCallback cb);
 
     void queueInLoop(std::function<void()> cb);
-
     void runInLoop(std::function<void()> cb);
-
     void stop();
 
     void setDecoder(std::unique_ptr<FrameDecoder> decoder);
-
     void cancelTimer(TimerQueue::TimerId timerId);
 
 private:
     void accept_new_connection();
-    void handle_client_event(int fd);
+
+    // 传入原始 epoll 事件掩码，统一处理读写和连接状态。
+    void handle_client_event(int fd, uint32_t revents);
 
     std::vector<Event> get_events(int n);
 
@@ -51,15 +54,22 @@ private:
 private:
     SocketListener socketListener_;
     int wakeup_fd_;
+
     EpollPoller epollPoller_;
     ConnectionManager connectionManager_;
 
     ClientMessageCallback message_callback_;
+
     TimerQueue timer_queue_;
+
     std::thread::id loop_thread_id_;
+
     std::vector<std::function<void()>> tasks_;
     std::mutex mutex_;
+
     std::unique_ptr<FrameDecoder> decoder_;
+
     std::atomic<bool> running_;
+
     int epoll_timeout_ms_;
 };
