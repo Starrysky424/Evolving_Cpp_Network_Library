@@ -12,11 +12,11 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <cstdio>
+#include <cstdint>
+#include <exception>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
-
 namespace {
 
 class FdGuard {
@@ -52,7 +52,7 @@ bool write_eventfd(int fd) {
             continue;
         }
 
-        // eventfd 计数器已经非零，说明唤醒已经处于 pending 状态。
+        // eventfd 已经有待处理通知。
         if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             return true;
         }
@@ -68,10 +68,7 @@ EventLoop::EventLoop(Config& config)
       epollPoller_(config.max_events),
       connectionManager_(&epollPoller_, config.recv_buffer_size),
       timer_queue_(this),
-      running_(true),
       epoll_timeout_ms_(config.epoll_timeout_ms) {
-    // 在其他成员构造完成后再创建 eventfd。
-    // 使用局部 RAII，确保构造函数后续操作失败时不泄漏。
     const int fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
     if (fd == -1) {
@@ -79,58 +76,105 @@ EventLoop::EventLoop(Config& config)
     }
 
     FdGuard fd_guard(fd);
+
     wakeup_fd_ = fd;
 
-    signal(SIGPIPE, SIG_IGN);
+    // Connection 使用 MSG_NOSIGNAL，
+    // 此处保留进程级 SIGPIPE 忽略策略。
+    ::signal(SIGPIPE, SIG_IGN);
 
     listener_id_ = epollPoller_.add_fd(socketListener_.fd());
-    wakeup_id_ = epollPoller_.add_fd(wakeup_fd_);
-    timer_id_ = epollPoller_.add_fd(timer_queue_.getTimerFd());
 
-   
+    wakeup_id_ = epollPoller_.add_fd(wakeup_fd_);
+
+    timer_id_ = epollPoller_.add_fd(timer_queue_.getTimerFd());
+    construction_thread_id_ = std::this_thread::get_id();
     startIdleTimeout();
+
     fd_guard.release();
 
-    LOG_INFO("TCP server initialized");
+    LOG_INFO("EventLoop initialized");
 }
 
 EventLoop::~EventLoop() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        accepting_tasks_ = false;
-    }
+    // 必须由外部先 stop() 并 join 对应线程。
+    const State current = state_.load(std::memory_order_acquire);
 
-    running_.store(false, std::memory_order_release);
+    if (current == State::Running) {
+        LOG_ERROR("EventLoop destroyed while still running");
+    }
 
     if (wakeup_fd_ >= 0) {
         ::close(wakeup_fd_);
         wakeup_fd_ = -1;
     }
+    if (run_active_.load(std::memory_order_acquire)) {
+        LOG_ERROR("EventLoop destroyed before its run thread exited");
+
+        std::terminate();
+    }
+}
+
+bool EventLoop::isInLoopThread() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    return loop_thread_id_ == std::this_thread::get_id();
+}
+
+bool EventLoop::isRunning() const noexcept {
+    return state_.load(std::memory_order_acquire) == State::Running;
+}
+
+bool EventLoop::isStopped() const noexcept {
+    return state_.load(std::memory_order_acquire) == State::Stopped;
+}
+
+void EventLoop::set_message_callback(ClientMessageCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (state_.load(std::memory_order_acquire) != State::Created) {
+        throw std::logic_error("message callback must be configured before run()");
+    }
+
+    message_callback_ = std::move(callback);
+}
+
+void EventLoop::setDecoder(std::unique_ptr<FrameDecoder> decoder) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (state_.load(std::memory_order_acquire) != State::Created) {
+        throw std::logic_error("decoder must be configured before run()");
+    }
+
+    decoder_ = std::move(decoder);
 }
 
 void EventLoop::accept_new_connection() {
-    while (running_.load(std::memory_order_acquire)) {
+    while (state_.load(std::memory_order_acquire) == State::Running) {
         const int client_fd = socketListener_.accept();
 
         if (client_fd == -1) {
-            if (errno == EINTR) {
+            const int error = errno;
+
+            if (error == EINTR || error == ECONNABORTED || error == EPROTO) {
                 continue;
             }
 
-            // 非阻塞 accept 队列已经取空。
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (error == EAGAIN || error == EWOULDBLOCK) {
                 break;
             }
 
-            LOG_ERROR("accept failed, errno:%d", errno);
+            LOG_ERROR("accept4 failed, errno:%d", error);
+
             break;
         }
 
         try {
             connectionManager_.add_connection(client_fd);
         } catch (const std::exception& error) {
-            // add_connection 接管 fd 后，注册失败会回滚并关闭 fd。
+            // ConnectionManager 负责注册失败时回滚 fd。
             LOG_ERROR("add connection failed: %s", error.what());
+
             continue;
         }
 
@@ -147,28 +191,42 @@ void EventLoop::accept_new_connection() {
 
         client->setMessageCallback(message_callback_);
 
+        // 不再捕获裸 Connection*。
+        // 回调执行时从当前 Loop 的 ConnectionManager 重新查找。
         client->setWriteCallbacks(
-            [this, client_fd, client]() {
-                if (client->enable_write()) {
-                    epollPoller_.modify_fd(client_fd, client->events());
+            [this, client_fd]() {
+                Connection* conn = connectionManager_.get_connection(client_fd);
+
+                if (conn == nullptr) {
+                    return;
+                }
+
+                if (conn->enable_write()) {
+                    epollPoller_.modify_fd(client_fd, conn->events());
                 }
             },
-            [this, client_fd, client]() {
-                if (client->disable_write()) {
-                    epollPoller_.modify_fd(client_fd, client->events());
+            [this, client_fd]() {
+                Connection* conn = connectionManager_.get_connection(client_fd);
+
+                if (conn == nullptr) {
+                    return;
+                }
+
+                if (conn->disable_write()) {
+                    epollPoller_.modify_fd(client_fd, conn->events());
                 }
             });
     }
 }
 
-void EventLoop::handle_client_event(int fd, uint32_t revents) {
+void EventLoop::handle_client_event(int fd, std::uint32_t revents) {
     Connection* client = connectionManager_.get_connection(fd);
 
     if (client == nullptr) {
         return;
     }
 
-    // 第一步：读取 socket 上的待处理错误。
+    // 1. 获取 socket 错误。
     int socket_error = 0;
 
     if (revents & EPOLLERR) {
@@ -185,8 +243,8 @@ void EventLoop::handle_client_event(int fd, uint32_t revents) {
         }
     }
 
-    // 第二步：优先处理可能已经到达的接收数据。
-    const uint32_t read_events = EPOLLIN | EPOLLRDHUP | EPOLLHUP;
+    // 2. 优先读取数据。
+    const std::uint32_t read_events = EPOLLIN | EPOLLRDHUP | EPOLLHUP;
 
     const bool should_read = (revents & read_events) != 0;
 
@@ -201,9 +259,9 @@ void EventLoop::handle_client_event(int fd, uint32_t revents) {
         }
     }
 
-    // 第三步：错误连接和 HUP 连接不再尝试发送响应。
-    // EPOLLRDHUP 不在这里直接关闭连接。
+    // 3. 错误连接和 HUP 连接不再发送响应。
     const bool fatal_error = socket_error != 0;
+
     const bool hung_up = (revents & EPOLLHUP) != 0;
 
     if (fatal_error || hung_up) {
@@ -211,7 +269,7 @@ void EventLoop::handle_client_event(int fd, uint32_t revents) {
         return;
     }
 
-    // 第四步：处理输出数据。
+    // 4. 处理输出缓冲区。
     const bool has_output = client->output_buffer().read_able_bytes() > 0;
 
     const bool should_write = (revents & EPOLLOUT) != 0 || io_event == IOEvent::DATA ||
@@ -224,7 +282,7 @@ void EventLoop::handle_client_event(int fd, uint32_t revents) {
         }
     }
 
-    // 第五步：对端发送方向已关闭，且本端响应全部发送完成。
+    // 5. 对端半关闭且响应发送完成后关闭连接。
     client = connectionManager_.get_connection(fd);
 
     if (client == nullptr) {
@@ -233,91 +291,12 @@ void EventLoop::handle_client_event(int fd, uint32_t revents) {
 
     if (client->peer_close() && client->output_buffer().read_able_bytes() == 0) {
         connectionManager_.delete_connection(fd);
-        return;
     }
-}
-
-void EventLoop::run() {
-    loop_thread_id_ = std::this_thread::get_id();
-
-    while (running_.load(std::memory_order_acquire)) {
-        const int n = epollPoller_.wait(epoll_timeout_ms_);
-
-        if (n > 0) {
-            const auto events = get_events(n);
-
-            for (const auto& event : events) {
-                if (!running_.load(std::memory_order_acquire)) {
-                    break;
-                }
-
-                switch (event.type) {
-                    case EventType::NEW_CONNECTION:
-                        accept_new_connection();
-                        break;
-
-                    case EventType::CLIENT_IO: {
-                        // 处理前再次按 ID 验证。
-                        // 旧事件即使携带相同 fd，也不能命中新连接。
-                        Connection* client =
-                            connectionManager_.get_connection_by_id(event.registration_id);
-
-                        if (client == nullptr || client->fd() != event.fd) {
-                            break;
-                        }
-
-                        handle_client_event(event.fd, event.events);
-                        break;
-                    }
-
-                    case EventType::TIMER:
-                        timer_queue_.handleRead();
-                        break;
-
-                    case EventType::WAKEUP: {
-                        std::uint64_t value = 0;
-
-                        while (true) {
-                            const ssize_t bytes = ::read(wakeup_fd_, &value, sizeof(value));
-
-                            if (bytes == static_cast<ssize_t>(sizeof(value))) {
-                                continue;
-                            }
-
-                            if (bytes == -1 && errno == EINTR) {
-                                continue;
-                            }
-
-                            if (bytes == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                                break;
-                            }
-
-                            if (bytes == -1) {
-                                LOG_ERROR("read eventfd failed, errno:%d", errno);
-                            }
-
-                            break;
-                        }
-
-                        break;
-                    }
-
-                    default:
-                        break;
-                }
-            }
-        }
-
-        // 即使 stop 已经被调用，也要执行停止前已接受的任务。
-        do_pending_tasks();
-    }
-
-    // 退出前再检查一次任务队列。
-    do_pending_tasks();
 }
 
 std::vector<Event> EventLoop::get_events(int n) {
     std::vector<Event> events;
+
     events.reserve(static_cast<std::size_t>(n));
 
     const auto& ready_events = epollPoller_.get_ready_events();
@@ -329,22 +308,24 @@ std::vector<Event> EventLoop::get_events(int n) {
 
         if (id == listener_id_) {
             events.emplace_back(socketListener_.fd(), EventType::NEW_CONNECTION, revents, id);
+
             continue;
         }
 
         if (id == timer_id_) {
             events.emplace_back(timer_queue_.getTimerFd(), EventType::TIMER, revents, id);
+
             continue;
         }
 
         if (id == wakeup_id_) {
             events.emplace_back(wakeup_fd_, EventType::WAKEUP, revents, id);
+
             continue;
         }
 
         const auto fd = epollPoller_.get_fd_by_id(id);
 
-        // 注册项已经被移除，属于迟到事件。
         if (!fd.has_value()) {
             continue;
         }
@@ -355,25 +336,124 @@ std::vector<Event> EventLoop::get_events(int n) {
     return events;
 }
 
-void EventLoop::set_message_callback(ClientMessageCallback callback) {
-    message_callback_ = std::move(callback);
+void EventLoop::handle_wakeup_event() {
+    std::uint64_t value = 0;
+
+    while (true) {
+        const ssize_t bytes = ::read(wakeup_fd_, &value, sizeof(value));
+
+        if (bytes == static_cast<ssize_t>(sizeof(value))) {
+            continue;
+        }
+
+        if (bytes == -1 && errno == EINTR) {
+            continue;
+        }
+
+        if (bytes == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+
+        if (bytes == -1) {
+            LOG_ERROR("read eventfd failed, errno:%d", errno);
+        } else {
+            LOG_ERROR("unexpected eventfd read size:%zd", bytes);
+        }
+
+        break;
+    }
 }
 
-TimerQueue::TimerId EventLoop::runAt(std::chrono::steady_clock::time_point when,
-                                     TimerQueue::TimerCallback cb) {
-    return timer_queue_.addTimer(std::move(cb), when, std::chrono::milliseconds(0));
+void EventLoop::run() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        const State current = state_.load(std::memory_order_acquire);
+
+        if (current == State::Created) {
+            state_.store(State::Running, std::memory_order_release);
+        } else if (current != State::Stopping) {
+            throw std::logic_error("EventLoop::run() can only be called once");
+        }
+
+        // 在线程 ID 发布前持有同一把锁，
+        // 避免其他线程读取到未初始化的 owner ID。
+        loop_thread_id_ = std::this_thread::get_id();
+        run_active_.store(true, std::memory_order_release);
+    }
+
+    try {
+        while (state_.load(std::memory_order_acquire) == State::Running) {
+            const int n = epollPoller_.wait(epoll_timeout_ms_);
+
+            // stop() 可能在 epoll_wait 期间被其他线程调用。
+            if (state_.load(std::memory_order_acquire) != State::Running) {
+                break;
+            }
+
+            if (n > 0) {
+                const auto events = get_events(n);
+
+                for (const auto& event : events) {
+                    if (state_.load(std::memory_order_acquire) != State::Running) {
+                        break;
+                    }
+
+                    switch (event.type) {
+                        case EventType::NEW_CONNECTION:
+                            accept_new_connection();
+                            break;
+
+                        case EventType::CLIENT_IO: {
+                            // 通过 registration_id 验证连接身份。
+                            Connection* client =
+                                connectionManager_.get_connection_by_id(event.registration_id);
+
+                            if (client == nullptr || client->fd() != event.fd) {
+                                break;
+                            }
+
+                            handle_client_event(event.fd, event.events);
+
+                            break;
+                        }
+
+                        case EventType::TIMER:
+                            timer_queue_.handleRead();
+                            break;
+
+                        case EventType::WAKEUP:
+                            handle_wakeup_event();
+                            break;
+
+                        default:
+                            break;
+                    }
+                }
+            }
+
+            // 执行已经接受的任务。
+            do_pending_tasks();
+        }
+    } catch (const std::exception& error) {
+        LOG_ERROR("EventLoop terminated by exception: %s", error.what());
+
+        state_.store(State::Stopping, std::memory_order_release);
+    } catch (...) {
+        LOG_ERROR("EventLoop terminated by unknown exception");
+
+        state_.store(State::Stopping, std::memory_order_release);
+    }
+
+    // 停止前已经接受的任务仍然执行。
+    do_pending_tasks();
+
+    state_.store(State::Stopped, std::memory_order_release);
+    run_active_.store(false, std::memory_order_release);
+    LOG_INFO("EventLoop stopped");
 }
 
-TimerQueue::TimerId EventLoop::runAfter(std::chrono::milliseconds delay,
-                                        TimerQueue::TimerCallback cb) {
-    return runAt(std::chrono::steady_clock::now() + delay, std::move(cb));
-}
 
-TimerQueue::TimerId EventLoop::runEvery(std::chrono::milliseconds interval,
-                                        TimerQueue::TimerCallback cb) {
-    return timer_queue_.addTimer(std::move(cb), std::chrono::steady_clock::now() + interval,
-                                 interval);
-}
 
 void EventLoop::startIdleTimeout() {
     runEvery(std::chrono::seconds(5), [this]() {
@@ -385,8 +465,6 @@ void EventLoop::startIdleTimeout() {
 
         connectionManager_.forEachConn([&](Connection* conn) {
             if (now - conn->getLastActiveTime() > timeout) {
-                LOG_INFO("[IdleTimeout] fd:%d idle timeout, close", conn->fd());
-
                 expired_fds.push_back(conn->fd());
             }
         });
@@ -415,7 +493,9 @@ bool EventLoop::queueInLoop(std::function<void()> cb) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        if (!accepting_tasks_) {
+        const State current = state_.load(std::memory_order_acquire);
+
+        if (current != State::Created && current != State::Running) {
             return false;
         }
 
@@ -423,6 +503,7 @@ bool EventLoop::queueInLoop(std::function<void()> cb) {
     }
 
     wakeup();
+
     return true;
 }
 
@@ -431,7 +512,11 @@ bool EventLoop::runInLoop(std::function<void()> cb) {
         return false;
     }
 
-    if (std::this_thread::get_id() == loop_thread_id_ && running_.load(std::memory_order_acquire)) {
+    if (isInLoopThread()) {
+        if (!isRunning()) {
+            return false;
+        }
+
         cb();
         return true;
     }
@@ -444,9 +529,11 @@ void EventLoop::do_pending_tasks() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+
         local_tasks.swap(tasks_);
     }
 
+    // 执行任务时不持有任务队列锁。
     for (auto& task : local_tasks) {
         try {
             task();
@@ -459,23 +546,70 @@ void EventLoop::do_pending_tasks() {
 }
 
 void EventLoop::stop() {
+    bool need_wakeup = false;
+
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // 先关闭任务接收入口。
-        accepting_tasks_ = false;
+        const State current = state_.load(std::memory_order_acquire);
 
-        running_.store(false, std::memory_order_release);
+        if (current == State::Created || current == State::Running) {
+            state_.store(State::Stopping, std::memory_order_release);
+
+            need_wakeup = true;
+        }
     }
 
-    // 唤醒可能阻塞在 epoll_wait 的 Loop 线程。
-    wakeup();
+    if (need_wakeup) {
+        // 唤醒可能阻塞在 epoll_wait 的线程。
+        wakeup();
+    }
 }
 
-void EventLoop::setDecoder(std::unique_ptr<FrameDecoder> decoder) {
-    decoder_ = std::move(decoder);
+void EventLoop::require_timer_thread() const {
+    const State current = state_.load(std::memory_order_acquire);
+
+    // 构造阶段允许初始化定时器。
+    if (current == State::Created && std::this_thread::get_id() == construction_thread_id_) {
+        return;
+    }
+
+    // 启动后，TimerQueue 只允许所属 Loop 线程访问。
+    if (current == State::Running && isInLoopThread()) {
+        return;
+    }
+
+    throw std::logic_error("TimerQueue must be accessed from its owning EventLoop thread");
+}
+
+TimerQueue::TimerId EventLoop::runAt(std::chrono::steady_clock::time_point when,
+                                     TimerQueue::TimerCallback cb) {
+    require_timer_thread();
+
+    return timer_queue_.addTimer(std::move(cb), when, std::chrono::milliseconds(0));
+}
+
+TimerQueue::TimerId EventLoop::runAfter(std::chrono::milliseconds delay,
+                                        TimerQueue::TimerCallback cb) {
+    require_timer_thread();
+
+    return runAt(std::chrono::steady_clock::now() + delay, std::move(cb));
+}
+
+TimerQueue::TimerId EventLoop::runEvery(std::chrono::milliseconds interval,
+                                        TimerQueue::TimerCallback cb) {
+    require_timer_thread();
+
+    if (interval.count() <= 0) {
+        throw std::invalid_argument("runEvery interval must be positive");
+    }
+
+    return timer_queue_.addTimer(std::move(cb), std::chrono::steady_clock::now() + interval,
+                                 interval);
 }
 
 void EventLoop::cancelTimer(TimerQueue::TimerId timerId) {
+    require_timer_thread();
+
     timer_queue_.cancel(timerId);
 }

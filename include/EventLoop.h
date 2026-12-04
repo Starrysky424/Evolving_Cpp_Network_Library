@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -20,7 +21,9 @@ class EventLoop {
 public:
     using ClientMessageCallback = std::function<void(Connection&, const std::string&)>;
 
-    EventLoop(Config& config);
+    enum class State : std::uint8_t { Created, Running, Stopping, Stopped };
+
+    explicit EventLoop(Config& config);
     ~EventLoop();
 
     EventLoop(const EventLoop&) = delete;
@@ -31,7 +34,22 @@ public:
 
     void run();
 
+    // 只能在 run() 启动之前配置。
     void set_message_callback(ClientMessageCallback callback);
+    void setDecoder(std::unique_ptr<FrameDecoder> decoder);
+
+    // 跨线程任务投递。
+    bool queueInLoop(std::function<void()> cb);
+
+    // 当前属于 Loop 线程时直接执行，否则投递任务。
+    bool runInLoop(std::function<void()> cb);
+
+    // 幂等停止请求，不负责等待线程退出。
+    void stop();
+
+    bool isInLoopThread() const;
+    bool isRunning() const noexcept;
+    bool isStopped() const noexcept;
 
     TimerQueue::TimerId runAt(std::chrono::steady_clock::time_point when,
                               TimerQueue::TimerCallback cb);
@@ -40,21 +58,12 @@ public:
 
     TimerQueue::TimerId runEvery(std::chrono::milliseconds interval, TimerQueue::TimerCallback cb);
 
-    // 返回 false 表示 EventLoop 已经停止接收任务。
-    bool queueInLoop(std::function<void()> cb);
-
-    bool runInLoop(std::function<void()> cb);
-
-    void stop();
-
-    void setDecoder(std::unique_ptr<FrameDecoder> decoder);
-
     void cancelTimer(TimerQueue::TimerId timerId);
 
 private:
     void accept_new_connection();
 
-    void handle_client_event(int fd, uint32_t revents);
+    void handle_client_event(int fd, std::uint32_t revents);
 
     std::vector<Event> get_events(int n);
 
@@ -62,14 +71,21 @@ private:
 
     void wakeup();
 
+    void handle_wakeup_event();
+
     void do_pending_tasks();
 
+    void require_timer_thread() const;
+
 private:
+    // 每个 EventLoop 拥有自己的监听 socket。
+    // 多个监听 socket 通过 SO_REUSEPORT 绑定相同端口。
     SocketListener socketListener_;
 
     int wakeup_fd_{-1};
 
     EpollPoller epollPoller_;
+
     ConnectionManager connectionManager_;
 
     ClientMessageCallback message_callback_;
@@ -80,16 +96,17 @@ private:
     std::uint64_t wakeup_id_{0};
     std::uint64_t timer_id_{0};
 
+    // mutex_ 同时保护任务队列和 loop_thread_id_。
+    mutable std::mutex mutex_;
+
     std::thread::id loop_thread_id_;
 
     std::vector<std::function<void()>> tasks_;
-    std::mutex mutex_;
-
-    bool accepting_tasks_{true};
 
     std::unique_ptr<FrameDecoder> decoder_;
 
-    std::atomic<bool> running_{true};
-
+    std::atomic<State> state_{State::Created};
+    std::thread::id construction_thread_id_;
+    std::atomic<bool> run_active_{false};
     int epoll_timeout_ms_;
 };

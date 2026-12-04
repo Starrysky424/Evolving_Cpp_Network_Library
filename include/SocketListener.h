@@ -1,19 +1,29 @@
-#pragma
+
+#pragma once
 
 #include "Config.h"
+
 class SocketListener {
 public:
-    explicit SocketListener(Config &config);
+    explicit SocketListener(Config& config);
     ~SocketListener();
-    int fd() const;
 
+    SocketListener(const SocketListener&) = delete;
+    SocketListener& operator=(const SocketListener&) = delete;
+
+    SocketListener(SocketListener&&) = delete;
+    SocketListener& operator=(SocketListener&&) = delete;
+
+    int fd() const noexcept;
+
+    // 成功返回客户端 fd，失败返回 -1，具体原因通过 errno 获取。
     int accept();
-    void close();
+
+    void close() noexcept;
 
 private:
-    int fd_;
     void initSocket(int port, int backlog);
 
-    SocketListener(const SocketListener &) = delete;
-    SocketListener &operator=(const SocketListener &) = delete;
+private:
+    int fd_{-1};
 };
