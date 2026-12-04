@@ -1,7 +1,5 @@
-#include "EventLoop.h"
 
-#include <sys/socket.h>
-#include <unistd.h>
+#include "EventLoop.h"
 
 #include <atomic>
 #include <cassert>
@@ -11,56 +9,52 @@
 
 int main() {
     Config config;
-    config.max_events = 4096;
+    config.max_events = 128;
     config.epoll_timeout_ms = 100;
     config.recv_buffer_size = 4096;
+
     EventLoop loop(config);
 
-    std::atomic<bool> loop_thread_task_executed{false};
-    std::atomic<bool> other_thread_task_executed{false};
+    std::atomic<bool> first_task_executed{false};
+    std::atomic<bool> direct_task_executed{false};
+    std::atomic<bool> cross_thread_task_executed{false};
+    std::atomic<bool> final_task_executed{false};
 
-    // 由其他线程先提交一个任务
-    // 让 EventLoop 线程启动后执行
-    loop.queueInLoop([&]() {
-        std::cout << "EventLoop thread task started." << std::endl;
+    assert(loop.queueInLoop([&]() {
+        first_task_executed.store(true);
 
-        // 此时已经处于 EventLoop 线程
-        // runInLoop() 应该直接执行
-        loop.runInLoop([&]() {
-            loop_thread_task_executed = true;
-            std::cout << "runInLoop direct task executed." << std::endl;
-        });
-    });
+        assert(loop.runInLoop([&]() { direct_task_executed.store(true); }));
+    }));
 
-    // EventLoop线程
     std::thread loop_thread([&]() { loop.run(); });
 
-    // 等待 EventLoop 启动并处理第一个任务
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (int i = 0; i < 100 && !first_task_executed.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 
-    // 当前是主线程
-    // runInLoop() 应该进入 queueInLoop()
-    // 然后通过 eventfd 唤醒 EventLoop
-    loop.runInLoop([&]() {
-        other_thread_task_executed = true;
-        std::cout << "runInLoop cross-thread task executed." << std::endl;
-    });
+    assert(first_task_executed.load());
+    assert(direct_task_executed.load());
 
-    // 等待任务执行
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    assert(loop.runInLoop([&]() { cross_thread_task_executed.store(true); }));
 
-    assert(loop_thread_task_executed == true);
-    assert(other_thread_task_executed == true);
+    for (int i = 0; i < 100 && !cross_thread_task_executed.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 
-    std::cout << "runInLoop test passed." << std::endl;
+    assert(cross_thread_task_executed.load());
 
-    // 停止 EventLoop
+    // 停止前接受的任务应在退出前执行。
+    assert(loop.queueInLoop([&]() { final_task_executed.store(true); }));
+
     loop.stop();
 
-    // 等待 EventLoop线程退出
+    // stop 后拒绝新任务。
+    assert(!loop.queueInLoop([]() {}));
+
     loop_thread.join();
 
-    std::cout << "EventLoop test finished." << std::endl;
+    assert(final_task_executed.load());
 
+    std::cout << "EventLoop tests passed.\n";
     return 0;
 }

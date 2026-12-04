@@ -6,20 +6,22 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 class ConnectionManager {
 public:
+    using ConnectionId = EpollPoller::RegistrationId;
+
     explicit ConnectionManager(EpollPoller* poller, int recv_buffer_size);
 
-    // 成功后 ConnectionManager 接管 fd 所有权。
-    // 注册失败时销毁 Connection 并关闭 fd。
     void add_connection(int fd);
-
-    // 删除连接并释放 fd。
     void delete_connection(int fd);
 
     Connection* get_connection(int fd);
+    Connection* get_connection_by_id(ConnectionId id);
+
+    std::optional<ConnectionId> get_connection_id(int fd) const;
 
     bool has_connection(int fd) const;
 

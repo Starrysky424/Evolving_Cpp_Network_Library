@@ -4,48 +4,52 @@
 #include <sys/epoll.h>
 
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 class EpollPoller {
 public:
+    using RegistrationId = std::uint64_t;
+
     explicit EpollPoller(int max_events);
     ~EpollPoller();
 
     EpollPoller(const EpollPoller&) = delete;
     EpollPoller& operator=(const EpollPoller&) = delete;
-
     EpollPoller(EpollPoller&&) = delete;
     EpollPoller& operator=(EpollPoller&&) = delete;
 
-    // 注册 fd，默认监听可读事件。
-    // 重复注册会抛出 std::logic_error。
-    void add_fd(int fd, uint32_t events = EPOLLIN);
-
-    // 修改已经注册的 fd 的监听事件。
-    // 未注册的 fd 会抛出 std::logic_error。
+    RegistrationId add_fd(int fd, uint32_t events = EPOLLIN);
     void modify_fd(int fd, uint32_t events);
-
-    // 删除 fd。
-    // 对未注册 fd 重复删除是安全的。
     void remove_fd(int fd);
 
-    // 等待就绪事件。
-    // timeout_ms = -1 表示无限等待。
     int wait(int timeout_ms);
 
     const std::vector<epoll_event>& get_ready_events() const;
 
     bool has_fd(int fd) const;
 
+    std::optional<int> get_fd_by_id(RegistrationId id) const;
+    std::optional<RegistrationId> get_id_by_fd(int fd) const;
+
     int epoll_fd() const noexcept;
+
+private:
+    struct Registration {
+        uint32_t events;
+        RegistrationId id;
+    };
+
+    static RegistrationId next_id(RegistrationId current);
 
 private:
     int epoll_fd_{-1};
 
     std::vector<epoll_event> ready_events_;
 
-    // map 中存在 fd，表示该 fd 已经成功注册到 epoll。
-    // value 保存当前成功注册的事件掩码。
-    std::unordered_map<int, uint32_t> fd_events_;
+    std::unordered_map<int, Registration> fd_registrations_;
+    std::unordered_map<RegistrationId, int> id_to_fd_;
+
+    RegistrationId next_registration_id_{1};
 };

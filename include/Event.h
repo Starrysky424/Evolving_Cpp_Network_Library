@@ -1,3 +1,4 @@
+
 #pragma once
 
 #include <cstdint>
@@ -8,6 +9,8 @@ struct Event {
     int fd;
     EventType type;
     uint32_t events;
+    std::uint64_t registration_id;
 
-    Event(int fd, EventType type, uint32_t events = 0) : fd(fd), type(type), events(events) {}
+    Event(int fd, EventType type, uint32_t events = 0, std::uint64_t registration_id = 0)
+        : fd(fd), type(type), events(events), registration_id(registration_id) {}
 };
