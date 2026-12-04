@@ -6,6 +6,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -47,8 +48,8 @@ IOEvent Connection::recv_data() {
         }
 
         if (len == 0) {
-            // 对端关闭了发送方向。
-            // 这里不能直接销毁 Connection，因为服务端可能还有响应待发送。
+            // 对端关闭发送方向。
+            // 不能立即销毁 Connection，因为服务端可能还有响应待发送。
             peer_close_ = true;
             break;
         }
@@ -75,9 +76,21 @@ IOEvent Connection::recv_data() {
         if (message_callback_) {
             std::string message;
 
-            while (decode_message(message)) {
-                message_callback_(*this, message);
-                message.clear();
+            try {
+                while (decode_message(message)) {
+                    message_callback_(*this, message);
+                    message.clear();
+                }
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Connection(%d) message processing failed: %s\n", fd_,
+                             error.what());
+
+                return IOEvent::ERROR;
+            } catch (...) {
+                std::fprintf(stderr,
+                             "Connection(%d) message processing failed: unknown exception\n", fd_);
+
+                return IOEvent::ERROR;
             }
         }
 

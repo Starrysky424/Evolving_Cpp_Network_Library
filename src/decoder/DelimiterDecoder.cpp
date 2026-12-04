@@ -1,37 +1,46 @@
+
 #include "decoder/DelimiterDecoder.h"
 
-#include <iostream>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
-DelimiterDecoder::DelimiterDecoder(std::string delimiter) : delimiter_(std::move(delimiter)) {}
+DelimiterDecoder::DelimiterDecoder(std::string delimiter, std::size_t max_frame_size)
+    : delimiter_(std::move(delimiter)), max_frame_size_(max_frame_size) {
+    if (delimiter_.empty()) {
+        throw std::invalid_argument("DelimiterDecoder delimiter cannot be empty");
+    }
 
-std::optional<std::string> DelimiterDecoder::decode(Buffer &buffer) {
-    const char *data = buffer.get();
-    const size_t length = buffer.read_able_bytes();
+    if (delimiter_.size() > max_frame_size_) {
+        throw std::invalid_argument("DelimiterDecoder delimiter exceeds maximum frame size");
+    }
+}
 
-    // std::cout << "[DelimiterDecoder] readable bytes: "
-    //           << length << std::endl;
+std::optional<std::string> DelimiterDecoder::decode(Buffer& buffer) {
+    const char* data = buffer.get();
+    const auto readable = buffer.read_able_bytes();
 
-    if (length == 0) {
+    if (readable == 0) {
         return std::nullopt;
     }
 
-    std::string_view view(data, length);
+    const std::string_view view(data, readable);
 
-    const size_t pos = view.find(delimiter_);
+    const auto pos = view.find(delimiter_);
 
     if (pos == std::string_view::npos) {
-        // std::cout << "[DelimiterDecoder] delimiter not found"
-        //           << std::endl;
+        if (readable > max_frame_size_) {
+            throw std::length_error("DelimiterDecoder frame exceeds configured maximum");
+        }
 
         return std::nullopt;
     }
 
-    const size_t message_length = pos + delimiter_.size();
+    const auto message_length = pos + delimiter_.size();
 
-    // std::cout << "[DelimiterDecoder] message length: "
-    //           << message_length << std::endl;
+    if (message_length > max_frame_size_) {
+        throw std::length_error("DelimiterDecoder frame exceeds configured maximum");
+    }
 
     std::string message(data, message_length);
 
@@ -41,5 +50,5 @@ std::optional<std::string> DelimiterDecoder::decode(Buffer &buffer) {
 }
 
 std::unique_ptr<FrameDecoder> DelimiterDecoder::clone() const {
-    return std::make_unique<DelimiterDecoder>(delimiter_);
+    return std::make_unique<DelimiterDecoder>(delimiter_, max_frame_size_);
 }
