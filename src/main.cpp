@@ -21,17 +21,67 @@ void signal_handler(int) {
     stopping = 1;
 }
 
-std::string make_response(const std::string& message) {
-    if (message.find("HTTP/") != std::string::npos) {
-        return "HTTP/1.1 200 OK\r\n"
-               "Content-Type: text/plain\r\n"
-               "Content-Length: 12\r\n"
-               "Connection: keep-alive\r\n"
-               "\r\n"
-               "hello,world\n";
+// 判断消息是否包含合法格式的 HTTP/1.0 或 HTTP/1.1 请求行。
+// 这里只负责示例程序的简单请求识别，不是完整 HTTP Parser。
+bool parse_http_request_line(const std::string& message, std::string& method) {
+    const auto line_end = message.find("\r\n");
+
+    if (line_end == std::string::npos) {
+        return false;
     }
 
-    return message;
+    const auto first_space = message.find(' ');
+
+    if (first_space == std::string::npos || first_space == 0 || first_space >= line_end) {
+        return false;
+    }
+
+    const auto second_space = message.find(' ', first_space + 1);
+
+    if (second_space == std::string::npos || second_space <= first_space + 1 ||
+        second_space >= line_end) {
+        return false;
+    }
+
+    const std::string version = message.substr(second_space + 1, line_end - second_space - 1);
+
+    if (version != "HTTP/1.0" && version != "HTTP/1.1") {
+        return false;
+    }
+
+    method = message.substr(0, first_space);
+
+    return true;
+}
+
+std::string make_http_response(int status_code, const std::string& status_text,
+                               const std::string& body) {
+    return "HTTP/1.1 " + std::to_string(status_code) + " " + status_text +
+           "\r\n"
+           "Content-Type: text/plain\r\n"
+           "Content-Length: " +
+           std::to_string(body.size()) +
+           "\r\n"
+           "Connection: keep-alive\r\n"
+           "\r\n" +
+           body;
+}
+
+// 应用层业务处理。
+// 输入已经是一条由 FrameDecoder 提取出来的完整消息。
+std::string make_response(const std::string& message) {
+    std::string method;
+
+    if (!parse_http_request_line(message, method)) {
+        // 普通文本 Echo 示例。
+        return message;
+    }
+
+    if (method != "GET") {
+        return make_http_response(405, "Method Not Allowed", "method not supported\n");
+    }
+
+    return make_http_response(200, "OK", "hello,world\n");
 }
 
 }  // namespace
@@ -49,13 +99,11 @@ int main(int argc, char** argv) {
 
         if (config.thread_count <= 0) {
             LOG_ERROR("thread_count must be positive, got %d", config.thread_count);
-
             return 1;
         }
 
         if (config.port < 0 || config.port > 65535) {
             LOG_ERROR("invalid port: %d", config.port);
-
             return 1;
         }
 
@@ -72,17 +120,23 @@ int main(int argc, char** argv) {
         threads.reserve(thread_count);
 
         try {
-            // 第一步：创建所有 EventLoop。
+            // 创建所有 EventLoop。
             //
-            // 每个 EventLoop 都会创建自己的 Listener、
+            // 每个 EventLoop 都拥有自己的 Listener、
             // EpollPoller、ConnectionManager 和 TimerQueue。
             //
-            // SO_REUSEPORT 允许这些 Listener 绑定同一个端口。
+            // 每个 Loop 使用独立的 Decoder 配置。
             for (std::size_t i = 0; i < thread_count; ++i) {
                 auto loop = std::make_unique<EventLoop>(config);
 
-                loop->setDecoder(std::make_unique<DelimiterDecoder>("\r\n\r\n"));
+                // 当前示例采用 HTTP 请求头结束符进行分帧。
+                //
+                // 注意：这是简单的请求头分帧示例，
+                // 不支持完整 HTTP 消息体和 chunked 编码。
+                loop->setDecoder(
+                    std::make_unique<DelimiterDecoder>("\r\n\r\n", 64U * 1024U * 1024U));
 
+                // 回调接收到的是一条完整消息，而不是一次 recv() 的原始数据。
                 loop->set_message_callback([](Connection& connection, const std::string& message) {
                     const std::string response = make_response(message);
 
@@ -92,7 +146,7 @@ int main(int argc, char** argv) {
                 loops.push_back(std::move(loop));
             }
 
-            // 第二步：每个 EventLoop 对应一个工作线程。
+            // 每个 EventLoop 对应一个工作线程。
             for (std::size_t i = 0; i < thread_count; ++i) {
                 EventLoop* loop = loops[i].get();
 
@@ -107,8 +161,7 @@ int main(int argc, char** argv) {
 
             LOG_INFO("Server started with %zu EventLoop workers", thread_count);
 
-            // 第三步：主线程负责等待退出信号，
-            // 同时检查工作 Loop 是否意外退出。
+            // 主线程等待退出信号，同时检查工作 Loop 是否意外退出。
             bool unexpected_exit = false;
 
             while (stopping == 0) {
@@ -127,12 +180,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // 第四步：向所有 EventLoop 发送停止请求。
+            // 向所有 EventLoop 发送停止请求。
             for (auto& loop : loops) {
                 loop->stop();
             }
 
-            // 第五步：等待所有工作线程真正退出。
+            // 等待所有工作线程退出。
             for (auto& thread : threads) {
                 if (thread.joinable()) {
                     thread.join();
@@ -144,8 +197,7 @@ int main(int argc, char** argv) {
             return unexpected_exit ? 1 : 0;
 
         } catch (...) {
-            // 创建线程或初始化过程中发生异常时，
-            // 停止已经创建的 EventLoop，并回收已启动线程。
+            // 初始化或线程创建过程中发生异常时回收资源。
             for (auto& loop : loops) {
                 loop->stop();
             }
@@ -161,7 +213,6 @@ int main(int argc, char** argv) {
 
     } catch (const std::exception& error) {
         std::cerr << "Server exception: " << error.what() << std::endl;
-
         return 1;
     }
 }

@@ -5,17 +5,28 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 
+// 分隔符分帧解码器。
+//
+// 例如：
+// delimiter = "\r\n"
+//
+// 消息：
+// hello\r\n
+// world\r\n
+//
+// decode() 返回的消息包含分隔符。
 class DelimiterDecoder : public FrameDecoder {
 public:
-    // 默认最大消息长度为 64 MiB，包含分隔符。
+    // max_frame_size 表示完整消息的最大长度，包含分隔符。
     explicit DelimiterDecoder(std::string delimiter,
                               std::size_t max_frame_size = 64U * 1024U * 1024U);
 
-    std::optional<std::string> decode(Buffer& buffer) override;
+    [[nodiscard]] std::optional<std::string> decode(Buffer& buffer) override;
 
-    std::unique_ptr<FrameDecoder> clone() const override;
+    [[nodiscard]] std::unique_ptr<FrameDecoder> clone() const override;
 
 private:
     std::string delimiter_;

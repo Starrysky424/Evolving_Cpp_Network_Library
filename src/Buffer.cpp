@@ -2,6 +2,7 @@
 #include "Buffer.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -108,6 +109,33 @@ void Buffer::add_data(const char* data, std::size_t len) {
 
     if (data == nullptr) {
         throw std::invalid_argument("Buffer::add_data received null data");
+    }
+
+    // 如果数据源指向当前 Buffer 自身的存储区，
+    // 必须在 compact 或扩容之前保存副本。
+    //
+    // 否则 ensure_writable_bytes() 可能移动或释放原存储区，
+    // 导致后续 memcpy 使用失效指针。
+    std::vector<char> aliased_data;
+
+    const auto buffer_begin = reinterpret_cast<std::uintptr_t>(buffer_.data());
+    const auto source_begin = reinterpret_cast<std::uintptr_t>(data);
+
+    if (source_begin >= buffer_begin) {
+        const auto offset = source_begin - buffer_begin;
+
+        if (offset < buffer_.size()) {
+            const auto source_offset = static_cast<std::size_t>(offset);
+
+            // 源数据必须完全处于当前 Buffer 的存储范围内。
+            if (len > buffer_.size() - source_offset) {
+                throw std::invalid_argument(
+                    "Buffer::add_data source range exceeds internal storage");
+            }
+
+            aliased_data.assign(data, data + len);
+            data = aliased_data.data();
+        }
     }
 
     ensure_writable_bytes(len);

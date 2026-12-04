@@ -36,14 +36,60 @@ IOEvent Connection::recv_data() {
 
     bool received = false;
 
+    // 处理当前 input_buffer_ 中所有已经完整到达的消息。
+    // 未完整的消息由 Decoder 保留在 input_buffer_ 中，等待下一次 recv。
+    const auto process_buffered_messages = [this]() -> bool {
+        if (!message_callback_) {
+            return true;
+        }
+
+        std::string message;
+
+        try {
+            while (decode_message(message)) {
+                message_callback_(*this, message);
+                message.clear();
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "Connection(%d) message processing failed: %s\n", fd_,
+                         error.what());
+            return false;
+        } catch (...) {
+            std::fprintf(stderr, "Connection(%d) message processing failed: unknown exception\n",
+                         fd_);
+            return false;
+        }
+
+        return true;
+    };
+
     while (true) {
         const ssize_t len = ::recv(fd_, buffer.data(), buffer.size(), 0);
 
         if (len > 0) {
-            input_buffer_.add_data(buffer.data(), static_cast<std::size_t>(len));
+            try {
+                input_buffer_.add_data(buffer.data(), static_cast<std::size_t>(len));
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Connection(%d) input buffer append failed: %s\n", fd_,
+                             error.what());
+                return IOEvent::ERROR;
+            } catch (...) {
+                std::fprintf(stderr,
+                             "Connection(%d) input buffer append failed: unknown exception\n", fd_);
+                return IOEvent::ERROR;
+            }
 
             last_active_time_ = std::chrono::steady_clock::now();
             received = true;
+
+            // 关键修改：
+            // 每次 recv 成功后立即解码，不再等到 socket 被读空。
+            //
+            // 这样可以及时处理完整消息，并尽早发现超长或非法协议帧。
+            if (!process_buffered_messages()) {
+                return IOEvent::ERROR;
+            }
+
             continue;
         }
 
@@ -70,30 +116,9 @@ IOEvent Connection::recv_data() {
         return IOEvent::ERROR;
     }
 
-    // 优先处理已经收到的数据。
-    // 即使本轮随后观察到 EOF，也不能丢弃这些数据。
+    // 本轮收到过数据。
+    // 数据已经在每次 recv 成功后及时处理过。
     if (received) {
-        if (message_callback_) {
-            std::string message;
-
-            try {
-                while (decode_message(message)) {
-                    message_callback_(*this, message);
-                    message.clear();
-                }
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "Connection(%d) message processing failed: %s\n", fd_,
-                             error.what());
-
-                return IOEvent::ERROR;
-            } catch (...) {
-                std::fprintf(stderr,
-                             "Connection(%d) message processing failed: unknown exception\n", fd_);
-
-                return IOEvent::ERROR;
-            }
-        }
-
         return IOEvent::DATA;
     }
 

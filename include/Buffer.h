@@ -9,7 +9,9 @@ public:
     // 默认初始容量为 4 KiB。
     explicit Buffer(std::size_t initial_capacity = 4096);
 
-    // 追加数据。data == nullptr 且 len > 0 时抛出 invalid_argument。
+    // 追加数据。
+    // 支持 data 指向当前 Buffer 自身存储区中的有效数据。
+    // data == nullptr 且 len > 0 时抛出 invalid_argument。
     void add_data(const char* data, std::size_t len);
 
     // 当前可读数据大小。
