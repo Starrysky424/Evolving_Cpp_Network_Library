@@ -695,58 +695,7 @@ Evolving_Cpp_Network_Library/
 
 ---
 
-## 10. 面试时值得展开的设计问题
-
-相比背诵技术名词，更建议围绕项目中真实存在的实现回答：
-
-1.  **为什么从 select 演进到 epoll？**
-    对比就绪事件获取方式、连接规模和用户态遍历成本；同时说明 epoll
-    并不意味着所有操作都变成 O(1)。
-2.  **为什么使用非阻塞 I/O？** 解释 `EAGAIN`
-    的含义，以及读写未完成时如何交还事件循环。
-3.  **为什么不能一直监听 EPOLLOUT？** 结合 Socket
-    可写状态和空输出缓冲区导致的无效事件说明。
-4.  **TCP 粘包、半包如何处理？** 解释 Buffer 与 FrameDecoder
-    的边界，以及"不完整时不消费数据"的接口契约。
-5.  **fd 复用为什么会造成风险？** 解释 RegistrationId
-    如何标识一次注册实例，以及事件分发时为什么还要验证连接。
-6.  **为什么选择 SO_REUSEPORT + 多 EventLoop？** 解释每个 Loop
-    独立拥有监听 Socket
-    和连接集合的好处，以及它没有解决连接迁移和动态负载均衡。
-7.  **对端半关闭后为什么不能立即 close？** 从 TCP
-    半关闭语义、输入处理和待发送响应三个方面解释。
-8.  **eventfd 和 timerfd 分别解决什么问题？** 前者用于 Loop
-    唤醒，后者将定时器到期事件接入 epoll。
-9.  **如何证明一次优化有效？**
-    说明固定负载、多样本、错误数、延迟分位数和测试环境的重要性，并避免只比较单次峰值。
-
----
-
-## 11. 简历项目描述（可直接改写）
-
-**Evolving C++ Network Library｜Linux C++ 网络库**
-
-- 基于 Linux 非阻塞 Socket、`epoll` 和 Reactor 模型实现模块化 TCP
-  网络库，拆分
-  `EventLoop`、`EpollPoller`、`Connection`、`ConnectionManager`、`Buffer`
-  与 Decoder 等组件。
-- 设计 `SO_REUSEPORT` + one EventLoop per thread 的多线程模型，每个
-  Loop 独立管理监听 Socket、连接集合和事件轮询；通过 `eventfd`
-  实现跨线程任务投递与事件循环唤醒。
-- 实现动态 Buffer 与可扩展
-  FrameDecoder，支持长度字段和分隔符分帧；通过 RegistrationId 校验
-  epoll 事件对应的连接身份，并处理对端半关闭和空闲连接超时。
-- 使用 CMake、CTest 和 GitHub Actions
-  建立构建、格式检查与集成测试流程；在 Ubuntu 22.04 VM 的固定 TCP
-  负载测试中，以 100 连接、每连接 1,000 次请求、1 KiB payload、5
-  轮样本完成验证，平均约 **154k QPS**，样本错误数为 0。
-
-> 简历中的性能数字建议保留测试条件，面试时主动说明这是本机 VM
-> 回环测试，不将其包装为生产环境性能指标。
-
----
-
-## 12. 项目总结
+## 10. 项目总结
 
 这个项目的核心成果是形成了一条可解释的网络处理链路：非阻塞 Socket
 接入、epoll 就绪事件分发、EventLoop 线程归属、Connection
