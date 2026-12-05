@@ -1,5 +1,6 @@
-
 #include "ConnectionManager.h"
+
+#include "logger.h"
 
 #include <unistd.h>
 
@@ -32,7 +33,9 @@ private:
 ConnectionManager::ConnectionManager(EpollPoller* poller, int recv_buffer_size)
     : recv_buffer_size_(recv_buffer_size), poller_(poller) {
     if (recv_buffer_size_ <= 0) {
-        throw std::invalid_argument("ConnectionManager recv_buffer_size must be greater than zero");
+        throw std::invalid_argument(
+            "ConnectionManager recv_buffer_size "
+            "must be greater than zero");
     }
 
     if (poller_ == nullptr) {
@@ -49,6 +52,7 @@ void ConnectionManager::add_connection(int fd) {
         throw std::logic_error("ConnectionManager: fd is already managed");
     }
 
+    // 如果 Connection 构造失败，FdGuard 会关闭 fd。
     FdGuard fd_guard(fd);
 
     auto connection = std::make_unique<Connection>(fd, recv_buffer_size_);
@@ -63,7 +67,9 @@ void ConnectionManager::add_connection(int fd) {
 
     try {
         poller_->add_fd(fd, it->second->events());
+
     } catch (...) {
+        // 注册 epoll 失败时，销毁 Connection 并关闭 fd。
         connections_.erase(it);
         throw;
     }
@@ -76,20 +82,39 @@ void ConnectionManager::delete_connection(int fd) {
         return;
     }
 
-    // 先从 Poller 移除，再销毁 Connection。
+    // 先从 epoll 中注销，再销毁 Connection。
     poller_->remove_fd(fd);
 
     connections_.erase(it);
 }
 
+void ConnectionManager::clear() noexcept {
+    for (auto& entry : connections_) {
+        try {
+            poller_->remove_fd(entry.first);
+
+        } catch (const std::exception& error) {
+            LOG_ERROR(
+                "ConnectionManager shutdown: "
+                "failed to remove fd %d: %s",
+                entry.first, error.what());
+
+        } catch (...) {
+            LOG_ERROR(
+                "ConnectionManager shutdown: "
+                "failed to remove fd %d",
+                entry.first);
+        }
+    }
+
+    // Connection 析构时关闭其持有的 socket。
+    connections_.clear();
+}
+
 Connection* ConnectionManager::get_connection(int fd) {
     const auto it = connections_.find(fd);
 
-    if (it == connections_.end()) {
-        return nullptr;
-    }
-
-    return it->second.get();
+    return it == connections_.end() ? nullptr : it->second.get();
 }
 
 Connection* ConnectionManager::get_connection_by_id(ConnectionId id) {
@@ -127,9 +152,9 @@ bool ConnectionManager::has_connection(int fd) const {
 }
 
 void ConnectionManager::forEachConn(const std::function<void(Connection*)>& callback) {
-    for (auto& pair : connections_) {
-        if (pair.second) {
-            callback(pair.second.get());
+    for (auto& entry : connections_) {
+        if (entry.second) {
+            callback(entry.second.get());
         }
     }
 }

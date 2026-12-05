@@ -1,4 +1,3 @@
-
 #include "EventLoop.h"
 
 #include "Connection.h"
@@ -17,6 +16,7 @@
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+
 namespace {
 
 class FdGuard {
@@ -52,7 +52,7 @@ bool write_eventfd(int fd) {
             continue;
         }
 
-        // eventfd 已经有待处理通知。
+        // eventfd 已经存在待处理通知。
         if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             return true;
         }
@@ -88,7 +88,9 @@ EventLoop::EventLoop(Config& config)
     wakeup_id_ = epollPoller_.add_fd(wakeup_fd_);
 
     timer_id_ = epollPoller_.add_fd(timer_queue_.getTimerFd());
+
     construction_thread_id_ = std::this_thread::get_id();
+
     startIdleTimeout();
 
     fd_guard.release();
@@ -97,21 +99,16 @@ EventLoop::EventLoop(Config& config)
 }
 
 EventLoop::~EventLoop() {
-    // 必须由外部先 stop() 并 join 对应线程。
-    const State current = state_.load(std::memory_order_acquire);
+    // 必须先 stop()，再由外部 join 工作线程。
+    if (run_active_.load(std::memory_order_acquire)) {
+        LOG_ERROR("EventLoop destroyed before its run thread exited");
 
-    if (current == State::Running) {
-        LOG_ERROR("EventLoop destroyed while still running");
+        std::terminate();
     }
 
     if (wakeup_fd_ >= 0) {
         ::close(wakeup_fd_);
         wakeup_fd_ = -1;
-    }
-    if (run_active_.load(std::memory_order_acquire)) {
-        LOG_ERROR("EventLoop destroyed before its run thread exited");
-
-        std::terminate();
     }
 }
 
@@ -171,6 +168,7 @@ void EventLoop::accept_new_connection() {
 
         try {
             connectionManager_.add_connection(client_fd);
+
         } catch (const std::exception& error) {
             // ConnectionManager 负责注册失败时回滚 fd。
             LOG_ERROR("add connection failed: %s", error.what());
@@ -191,8 +189,8 @@ void EventLoop::accept_new_connection() {
 
         client->setMessageCallback(message_callback_);
 
-        // 不再捕获裸 Connection*。
-        // 回调执行时从当前 Loop 的 ConnectionManager 重新查找。
+        // 不捕获裸 Connection*。
+        // 回调执行时重新从 ConnectionManager 获取连接。
         client->setWriteCallbacks(
             [this, client_fd]() {
                 Connection* conn = connectionManager_.get_connection(client_fd);
@@ -238,6 +236,7 @@ void EventLoop::handle_client_event(int fd, std::uint32_t revents) {
 
         if (socket_error != 0) {
             LOG_ERROR("Socket error, fd:%d, error:%d", fd, socket_error);
+
         } else {
             LOG_WARN("EPOLLERR received with SO_ERROR=0, fd:%d", fd);
         }
@@ -356,6 +355,7 @@ void EventLoop::handle_wakeup_event() {
 
         if (bytes == -1) {
             LOG_ERROR("read eventfd failed, errno:%d", errno);
+
         } else {
             LOG_ERROR("unexpected eventfd read size:%zd", bytes);
         }
@@ -372,6 +372,7 @@ void EventLoop::run() {
 
         if (current == State::Created) {
             state_.store(State::Running, std::memory_order_release);
+
         } else if (current != State::Stopping) {
             throw std::logic_error("EventLoop::run() can only be called once");
         }
@@ -379,6 +380,7 @@ void EventLoop::run() {
         // 在线程 ID 发布前持有同一把锁，
         // 避免其他线程读取到未初始化的 owner ID。
         loop_thread_id_ = std::this_thread::get_id();
+
         run_active_.store(true, std::memory_order_release);
     }
 
@@ -435,10 +437,12 @@ void EventLoop::run() {
             // 执行已经接受的任务。
             do_pending_tasks();
         }
+
     } catch (const std::exception& error) {
         LOG_ERROR("EventLoop terminated by exception: %s", error.what());
 
         state_.store(State::Stopping, std::memory_order_release);
+
     } catch (...) {
         LOG_ERROR("EventLoop terminated by unknown exception");
 
@@ -448,12 +452,35 @@ void EventLoop::run() {
     // 停止前已经接受的任务仍然执行。
     do_pending_tasks();
 
-    state_.store(State::Stopped, std::memory_order_release);
+    // 先清理定时器，避免退出阶段再执行定时器回调。
+    try {
+        timer_queue_.clear();
+
+    } catch (const std::exception& error) {
+        LOG_ERROR("EventLoop timer cleanup failed: %s", error.what());
+
+    } catch (...) {
+        LOG_ERROR("EventLoop timer cleanup failed with unknown exception");
+    }
+
+    // 清理所有客户端连接。
+    connectionManager_.clear();
+
+    // 最后关闭监听 socket。
+    socketListener_.close();
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        loop_thread_id_ = std::thread::id{};
+    }
+
     run_active_.store(false, std::memory_order_release);
+
+    state_.store(State::Stopped, std::memory_order_release);
+
     LOG_INFO("EventLoop stopped");
 }
-
-
 
 void EventLoop::startIdleTimeout() {
     runEvery(std::chrono::seconds(5), [this]() {
@@ -537,8 +564,10 @@ void EventLoop::do_pending_tasks() {
     for (auto& task : local_tasks) {
         try {
             task();
+
         } catch (const std::exception& error) {
             LOG_ERROR("EventLoop task exception: %s", error.what());
+
         } catch (...) {
             LOG_ERROR("EventLoop task unknown exception");
         }
@@ -608,8 +637,8 @@ TimerQueue::TimerId EventLoop::runEvery(std::chrono::milliseconds interval,
                                  interval);
 }
 
-void EventLoop::cancelTimer(TimerQueue::TimerId timerId) {
+void EventLoop::cancelTimer(TimerQueue::TimerId timer_id) {
     require_timer_thread();
 
-    timer_queue_.cancel(timerId);
+    timer_queue_.cancel(timer_id);
 }

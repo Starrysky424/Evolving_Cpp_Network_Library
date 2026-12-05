@@ -1,67 +1,83 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <queue>
 #include <unordered_set>
 #include <vector>
+
 class EventLoop;
 
+// TimerQueue 由一个 EventLoop 独占。
+// 所有定时器操作必须在所属 EventLoop 线程中执行。
 class TimerQueue {
 public:
     using TimerCallback = std::function<void()>;
 
     struct TimerId {
-        int64_t sequence;
+        std::int64_t sequence{0};
+
+        friend bool operator==(TimerId lhs, TimerId rhs) noexcept {
+            return lhs.sequence == rhs.sequence;
+        }
     };
 
-    TimerQueue(EventLoop *loop);
-
+    explicit TimerQueue(EventLoop* loop);
     ~TimerQueue();
 
-    //添加定时器
+    TimerQueue(const TimerQueue&) = delete;
+    TimerQueue& operator=(const TimerQueue&) = delete;
+
     TimerId addTimer(TimerCallback cb, std::chrono::steady_clock::time_point when,
                      std::chrono::milliseconds interval);
 
-    //取消定时器
-    void cancel(TimerId timerId);
+    void cancel(TimerId timer_id);
 
-    // 给epoll监听
-    int getTimerFd() const;
+    // 取消所有定时器，并解除 timerfd 定时。
+    // 仅用于 EventLoop 退出清理。
+    void clear();
 
-    // timerfd触发后调用
+    int getTimerFd() const noexcept;
+
     void handleRead();
 
 private:
     struct Timer {
         TimerId id;
-
         std::chrono::steady_clock::time_point when;
-
         TimerCallback cb;
-
         std::chrono::milliseconds interval;
 
-        bool cancelled = false;
+        bool operator>(const Timer& rhs) const noexcept {
+            if (when != rhs.when) {
+                return when > rhs.when;
+            }
 
-        bool operator>(const Timer &rhs) const { return when > rhs.when; }
+            return id.sequence > rhs.id.sequence;
+        }
     };
 
     using TimerHeap = std::priority_queue<Timer, std::vector<Timer>, std::greater<Timer>>;
 
     int createTimerfd();
 
-    //修改时间
     void resetTimerfd(std::chrono::steady_clock::time_point when);
 
-private:
-    EventLoop *loop_;
+    void disarmTimerfd();
 
-    int timerfd_;
+    void discardCancelledTimers();
+
+private:
+    int timerfd_{-1};
 
     TimerHeap heap_;
 
-    int64_t seq_counter_;
+    std::int64_t next_sequence_{1};
 
-    std::unordered_set<int64_t> cancelled_timers_;
+    // 当前仍然有效的定时器 ID。
+    std::unordered_set<std::int64_t> active_timers_;
+
+    // 已取消但尚未从堆中清理的定时器 ID。
+    std::unordered_set<std::int64_t> cancelled_timers_;
 };
