@@ -121,6 +121,17 @@ is_numeric() {
        "${1:-}" =~ ^[.][0-9]+([eE][-+]?[0-9]+)?$ ]]
 }
 
+is_non_negative_integer() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+# wrk latency values contain units, for example:
+# 123us, 1.23ms, 0.45s.
+is_latency() {
+    [[ "${1:-}" =~ ^[0-9]+([.][0-9]+)?(ns|us|µs|ms|s)$ ||
+       "${1:-}" =~ ^[.][0-9]+(ns|us|µs|ms|s)$ ]]
+}
+
 validate_positive_integer() {
     local name="$1"
     local value="$2"
@@ -326,13 +337,13 @@ run_tcp_case() {
         p95="$(extract_metric P95 "${sample_file}")"
         p99="$(extract_metric P99 "${sample_file}")"
 
-        if is_numeric "${errors}"; then
+        if is_non_negative_integer "${errors}"; then
             total_errors=$((total_errors + errors))
         fi
 
         if [[ "${status}" -eq 0 ]] &&
            grep -Eq 'Benchmark status[[:space:]]*:[[:space:]]*VALID([[:space:]]|$)' "${sample_file}" &&
-           is_numeric "${errors}" &&
+           is_non_negative_integer "${errors}" &&
            [[ "${errors}" == "0" ]] &&
            is_numeric "${qps}" &&
            is_numeric "${p50}" &&
@@ -521,8 +532,8 @@ run_wrk_case() {
        [[ "${WRK_SOCKET_ERRORS}" -gt 0 ]] ||
        [[ "${WRK_HTTP_ERRORS}" -gt 0 ]] ||
        ! is_numeric "${WRK_RPS}" ||
-       ! is_numeric "${WRK_AVG_LATENCY}" ||
-       ! is_numeric "${WRK_P99}"; then
+       ! is_latency "${WRK_AVG_LATENCY}" ||
+       ! is_latency "${WRK_P99}"; then
 
         echo "  Result: FAILED (exit=${status})"
         return 1
@@ -587,11 +598,11 @@ run_http_benchmark() {
 
             # Preserve the original selection strategy:
             # choose the connection count with the highest Requests/sec.
-            local current_rps
-            current_rps="$(printf "%.0f" "${WRK_RPS}")"
+            # Compare floating-point values without rounding.
+            if awk -v current="${WRK_RPS}" -v best="${BEST_HTTP_RPS}" \
+                'BEGIN { exit !(current > best) }'; then
 
-            if (( current_rps > BEST_HTTP_RPS )); then
-                BEST_HTTP_RPS="${current_rps}"
+                BEST_HTTP_RPS="${WRK_RPS}"
                 BEST_HTTP_CONNECTIONS="${connections}"
             fi
 
