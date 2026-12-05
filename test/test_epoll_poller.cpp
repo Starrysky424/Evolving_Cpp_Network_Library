@@ -45,19 +45,26 @@ int main() {
     assert(poller.has_fd(fd));
 
     poller.modify_fd(fd, EPOLLIN | EPOLLET);
+
+    // 重复设置相同事件不应该产生问题。
     poller.modify_fd(fd, EPOLLIN | EPOLLET);
 
     const std::uint64_t value = 1;
 
     assert(::write(fd, &value, sizeof(value)) == static_cast<ssize_t>(sizeof(value)));
 
+    // 第一次等待应该收到可读事件。
     assert(poller.wait(1000) == 1);
 
     const auto& events = poller.get_ready_events();
 
     assert(events[0].data.u64 == id);
     assert(events[0].events & EPOLLIN);
-    assert(events[0].events & EPOLLET);
+
+    // EPOLLET 是注册模式，不会出现在 epoll_wait 返回的 events 中。
+    // 这里通过实际行为验证边缘触发：
+    // fd 仍然可读，但没有新的状态边沿，因此不应该重复通知。
+    assert(poller.wait(0) == 0);
 
     std::uint64_t received = 0;
 
