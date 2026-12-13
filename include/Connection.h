@@ -1,4 +1,3 @@
-
 #pragma once
 
 #include "Buffer.h"
@@ -15,9 +14,11 @@
 
 class Connection {
 public:
+    using RegistrationId = std::uint64_t;
+
     using MessageCallback = std::function<void(Connection&, const std::string&)>;
 
-    using CloseCallback = std::function<void(int fd)>;
+    using CloseCallback = std::function<void(RegistrationId)>;
 
     Connection(int fd, int recv_buffer_size);
     ~Connection();
@@ -44,7 +45,12 @@ public:
     std::chrono::steady_clock::time_point getLastActiveTime() const;
 
     void setMessageCallback(MessageCallback callback);
+
     void setCloseCallback(CloseCallback callback);
+
+    // 由 ConnectionManager 调用。
+    // 每条连接只允许触发一次。
+    void notify_close(RegistrationId registration_id) noexcept;
 
     void setWriteCallbacks(std::function<void()> enable, std::function<void()> disable);
 
@@ -57,7 +63,6 @@ private:
 
     Buffer input_buffer_;
 
-    // 连接建立后监听可读和对端半关闭事件。
     uint32_t events_{EPOLLIN | EPOLLRDHUP};
 
     Buffer output_buffer_;
@@ -65,6 +70,7 @@ private:
     std::unique_ptr<FrameDecoder> decoder_;
 
     CloseCallback close_callback_;
+
     MessageCallback message_callback_;
 
     std::chrono::steady_clock::time_point last_active_time_;
@@ -72,8 +78,10 @@ private:
     int recv_buffer_size_;
 
     std::function<void()> enable_write_callback_;
+
     std::function<void()> disable_write_callback_;
 
-    // 表示对端已经关闭发送方向。
     bool peer_close_{false};
+
+    bool close_notified_{false};
 };

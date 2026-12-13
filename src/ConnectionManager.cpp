@@ -33,9 +33,7 @@ private:
 ConnectionManager::ConnectionManager(EpollPoller* poller, int recv_buffer_size)
     : recv_buffer_size_(recv_buffer_size), poller_(poller) {
     if (recv_buffer_size_ <= 0) {
-        throw std::invalid_argument(
-            "ConnectionManager recv_buffer_size "
-            "must be greater than zero");
+        throw std::invalid_argument("ConnectionManager recv_buffer_size must be greater than zero");
     }
 
     if (poller_ == nullptr) {
@@ -52,7 +50,6 @@ void ConnectionManager::add_connection(int fd) {
         throw std::logic_error("ConnectionManager: fd is already managed");
     }
 
-    // 如果 Connection 构造失败，FdGuard 会关闭 fd。
     FdGuard fd_guard(fd);
 
     auto connection = std::make_unique<Connection>(fd, recv_buffer_size_);
@@ -67,9 +64,7 @@ void ConnectionManager::add_connection(int fd) {
 
     try {
         poller_->add_fd(fd, it->second->events());
-
     } catch (...) {
-        // 注册 epoll 失败时，销毁 Connection 并关闭 fd。
         connections_.erase(it);
         throw;
     }
@@ -82,33 +77,56 @@ void ConnectionManager::delete_connection(int fd) {
         return;
     }
 
-    // 先从 epoll 中注销，再销毁 Connection。
+    const auto registration_id = poller_->get_id_by_fd(fd);
+
+    if (!registration_id.has_value()) {
+        throw std::logic_error("ConnectionManager: missing RegistrationId");
+    }
+
+    // 先注销 epoll。
     poller_->remove_fd(fd);
 
+    // 移出容器，但暂时不销毁 Connection。
+    auto connection = std::move(it->second);
+
     connections_.erase(it);
+
+    // 此时 Connection 不再能被 Manager 查到，
+    // 但对象仍然存活。
+    connection->notify_close(*registration_id);
+
+    // 函数返回时，局部 unique_ptr 自动析构。
+    // Connection 析构函数负责关闭 Socket。
 }
 
 void ConnectionManager::clear() noexcept {
-    for (auto& entry : connections_) {
+    while (!connections_.empty()) {
+        auto it = connections_.begin();
+
+        const int fd = it->first;
+
+        const auto registration_id = poller_->get_id_by_fd(fd);
+
         try {
-            poller_->remove_fd(entry.first);
-
+            poller_->remove_fd(fd);
         } catch (const std::exception& error) {
-            LOG_ERROR(
-                "ConnectionManager shutdown: "
-                "failed to remove fd %d: %s",
-                entry.first, error.what());
-
+            LOG_ERROR("ConnectionManager shutdown: failed to remove fd %d: %s", fd, error.what());
         } catch (...) {
-            LOG_ERROR(
-                "ConnectionManager shutdown: "
-                "failed to remove fd %d",
-                entry.first);
+            LOG_ERROR("ConnectionManager shutdown: failed to remove fd %d", fd);
         }
-    }
 
-    // Connection 析构时关闭其持有的 socket。
-    connections_.clear();
+        auto connection = std::move(it->second);
+
+        connections_.erase(it);
+
+        if (registration_id.has_value()) {
+            connection->notify_close(*registration_id);
+        } else {
+            LOG_ERROR("ConnectionManager shutdown: missing RegistrationId for fd %d", fd);
+        }
+
+        // 当前连接在本轮结束时销毁。
+    }
 }
 
 Connection* ConnectionManager::get_connection(int fd) {

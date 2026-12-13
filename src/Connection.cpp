@@ -1,4 +1,3 @@
-
 #include "Connection.h"
 
 #include <sys/socket.h>
@@ -31,13 +30,34 @@ Connection::~Connection() {
     }
 }
 
+void Connection::notify_close(RegistrationId registration_id) noexcept {
+    if (close_notified_) {
+        return;
+    }
+
+    close_notified_ = true;
+
+    // 移出回调，保证最多执行一次。
+    auto callback = std::move(close_callback_);
+
+    if (!callback) {
+        return;
+    }
+
+    try {
+        callback(registration_id);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "Connection close callback failed: %s\n", error.what());
+    } catch (...) {
+        std::fprintf(stderr, "Connection close callback failed: unknown exception\n");
+    }
+}
+
 IOEvent Connection::recv_data() {
     std::vector<char> buffer(static_cast<std::size_t>(recv_buffer_size_));
 
     bool received = false;
 
-    // 处理当前 input_buffer_ 中所有已经完整到达的消息。
-    // 未完整的消息由 Decoder 保留在 input_buffer_ 中，等待下一次 recv。
     const auto process_buffered_messages = [this]() -> bool {
         if (!message_callback_) {
             return true;
@@ -53,10 +73,12 @@ IOEvent Connection::recv_data() {
         } catch (const std::exception& error) {
             std::fprintf(stderr, "Connection(%d) message processing failed: %s\n", fd_,
                          error.what());
+
             return false;
         } catch (...) {
             std::fprintf(stderr, "Connection(%d) message processing failed: unknown exception\n",
                          fd_);
+
             return false;
         }
 
@@ -72,20 +94,19 @@ IOEvent Connection::recv_data() {
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "Connection(%d) input buffer append failed: %s\n", fd_,
                              error.what());
+
                 return IOEvent::ERROR;
             } catch (...) {
                 std::fprintf(stderr,
                              "Connection(%d) input buffer append failed: unknown exception\n", fd_);
+
                 return IOEvent::ERROR;
             }
 
             last_active_time_ = std::chrono::steady_clock::now();
+
             received = true;
 
-            // 关键修改：
-            // 每次 recv 成功后立即解码，不再等到 socket 被读空。
-            //
-            // 这样可以及时处理完整消息，并尽早发现超长或非法协议帧。
             if (!process_buffered_messages()) {
                 return IOEvent::ERROR;
             }
@@ -94,8 +115,6 @@ IOEvent Connection::recv_data() {
         }
 
         if (len == 0) {
-            // 对端关闭发送方向。
-            // 不能立即销毁 Connection，因为服务端可能还有响应待发送。
             peer_close_ = true;
             break;
         }
@@ -116,14 +135,10 @@ IOEvent Connection::recv_data() {
         return IOEvent::ERROR;
     }
 
-    // 本轮收到过数据。
-    // 数据已经在每次 recv 成功后及时处理过。
     if (received) {
         return IOEvent::DATA;
     }
 
-    // 本次没有新数据，但确认对端已经半关闭。
-    // EventLoop 仍然需要尝试发送已经排队的响应。
     if (peer_close_) {
         return IOEvent::PEER_HALF_CLOSE;
     }
@@ -140,6 +155,7 @@ bool Connection::send_data() {
             output_buffer_.fetch(static_cast<std::size_t>(send_n));
 
             last_active_time_ = std::chrono::steady_clock::now();
+
             continue;
         }
 
@@ -164,14 +180,12 @@ bool Connection::send_data() {
             return false;
         }
 
-        // 对非零长度发送请求，返回 0 不应继续空转。
         errno = EPIPE;
         std::perror("send returned zero");
 
         return false;
     }
 
-    // 只有输出缓冲区真正清空后才关闭 EPOLLOUT。
     if (disable_write_callback_) {
         disable_write_callback_();
     }
@@ -203,6 +217,7 @@ bool Connection::decode_message(std::string& message) {
     }
 
     message = std::move(*result);
+
     return true;
 }
 

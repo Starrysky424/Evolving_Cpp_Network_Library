@@ -18,7 +18,7 @@ public:
 
     void delete_connection(int fd);
 
-    // 关闭并释放所有连接。
+    // 关闭并释放所有连接，同时触发关闭通知。
     void clear() noexcept;
 
     Connection* get_connection(int fd);
