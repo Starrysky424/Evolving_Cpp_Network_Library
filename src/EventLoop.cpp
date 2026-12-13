@@ -1,3 +1,4 @@
+
 #include "EventLoop.h"
 
 #include "Connection.h"
@@ -136,6 +137,17 @@ void EventLoop::set_message_callback(ClientMessageCallback callback) {
     message_callback_ = std::move(callback);
 }
 
+// 新增：配置连接关闭回调。
+void EventLoop::set_connection_close_callback(ConnectionCloseCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (state_.load(std::memory_order_acquire) != State::Created) {
+        throw std::logic_error("connection close callback must be configured before run()");
+    }
+
+    connection_close_callback_ = std::move(callback);
+}
+
 void EventLoop::setDecoder(std::unique_ptr<FrameDecoder> decoder) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -182,6 +194,14 @@ void EventLoop::accept_new_connection() {
             connectionManager_.delete_connection(client_fd);
             continue;
         }
+
+        // 新增：为新连接安装关闭回调。
+        //
+        // ConnectionManager 删除连接时会调用 Connection::notify_close()，
+        // 最终将该连接的 RegistrationId 通知给 Serving 层。
+        //
+        // 这里运行在所属 EventLoop 线程中。
+        client->setCloseCallback(connection_close_callback_);
 
         if (decoder_) {
             client->setDecoder(decoder_->clone());
@@ -464,6 +484,7 @@ void EventLoop::run() {
     }
 
     // 清理所有客户端连接。
+    // ConnectionManager::clear() 会触发每个连接的关闭通知。
     connectionManager_.clear();
 
     // 最后关闭监听 socket。

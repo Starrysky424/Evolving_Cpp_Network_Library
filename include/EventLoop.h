@@ -21,6 +21,10 @@ class EventLoop {
 public:
     using ClientMessageCallback = std::function<void(Connection&, const std::string&)>;
 
+    // 连接关闭回调。
+    // 使用 RegistrationId 标识一次具体的连接注册，避免 fd 复用问题。
+    using ConnectionCloseCallback = Connection::CloseCallback;
+
     enum class State : std::uint8_t { Created, Running, Stopping, Stopped };
 
     explicit EventLoop(Config& config);
@@ -36,6 +40,10 @@ public:
 
     // 只能在 run() 启动之前配置。
     void set_message_callback(ClientMessageCallback callback);
+
+    // 设置连接关闭回调，只能在 run() 启动之前调用。
+    void set_connection_close_callback(ConnectionCloseCallback callback);
+
     void setDecoder(std::unique_ptr<FrameDecoder> decoder);
 
     // 跨线程任务投递。
@@ -89,6 +97,9 @@ private:
     ConnectionManager connectionManager_;
 
     ClientMessageCallback message_callback_;
+
+    // 新增：连接关闭回调。
+    ConnectionCloseCallback connection_close_callback_;
 
     TimerQueue timer_queue_;
 
