@@ -663,3 +663,53 @@ void EventLoop::cancelTimer(TimerQueue::TimerId timer_id) {
 
     timer_queue_.cancel(timer_id);
 }
+
+std::optional<std::uint64_t> EventLoop::getConnectionRegistrationId(int fd) {
+    if (!isInLoopThread()) {
+        throw std::logic_error("getConnectionRegistrationId must run in EventLoop thread");
+    }
+
+    return connectionManager_.get_connection_id(fd);
+}
+
+bool EventLoop::sendByRegistrationId(std::uint64_t registration_id, const std::string& data,
+                                     std::size_t max_output_bytes) {
+    if (!isInLoopThread()) {
+        throw std::logic_error("sendByRegistrationId must run in EventLoop thread");
+    }
+
+    Connection* connection = connectionManager_.get_connection_by_id(registration_id);
+
+    if (connection == nullptr) {
+        return false;
+    }
+
+    Buffer& output = connection->output_buffer();
+
+    const std::size_t current_bytes = output.read_able_bytes();
+
+    // 使用减法检查，避免 current_bytes + data.size() 溢出。
+    if (data.size() > max_output_bytes || current_bytes > max_output_bytes - data.size()) {
+        const int fd = connection->fd();
+
+        // 超过输出窗口上限，关闭慢连接。
+        // delete_connection 会触发连接关闭回调，
+        // Serving 随后按 RegistrationId 取消请求。
+        connectionManager_.delete_connection(fd);
+
+        return false;
+    }
+
+    output.add_data(data.data(), data.size());
+
+    // send_data 在数据未发送完时会启用 EPOLLOUT。
+    if (!connection->send_data()) {
+        const int fd = connection->fd();
+
+        connectionManager_.delete_connection(fd);
+
+        return false;
+    }
+
+    return true;
+}

@@ -1,6 +1,5 @@
 
 #pragma once
-
 #include "Config.h"
 #include "ConnectionManager.h"
 #include "EpollPoller.h"
@@ -10,10 +9,13 @@
 #include "decoder/FrameDecoder.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -67,6 +69,15 @@ public:
     TimerQueue::TimerId runEvery(std::chrono::milliseconds interval, TimerQueue::TimerCallback cb);
 
     void cancelTimer(TimerQueue::TimerId timerId);
+    // 只能在所属 EventLoop 线程调用。
+    // 根据当前 fd 查询本次连接注册身份。
+    std::optional<std::uint64_t> getConnectionRegistrationId(int fd);
+
+    // 只能在所属 EventLoop 线程调用。
+    // 按 RegistrationId 发送，并限制网络输出 Buffer 的最大待发送字节数。
+    // 返回 false 表示连接不存在、输出上限超出或发送失败。
+    bool sendByRegistrationId(std::uint64_t registration_id, const std::string& data,
+                              std::size_t max_output_bytes);
 
 private:
     void accept_new_connection();
