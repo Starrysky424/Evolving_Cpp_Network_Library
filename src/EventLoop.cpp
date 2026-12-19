@@ -158,6 +158,16 @@ void EventLoop::set_decode_error_callback(ClientDecodeErrorCallback callback) {
     decode_error_callback_ = std::move(callback);
 }
 
+void EventLoop::set_write_resume_callback(WriteResumeCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (state_.load(std::memory_order_acquire) != State::Created) {
+        throw std::logic_error("write resume callback must be configured before run()");
+    }
+
+    write_resume_callback_ = std::move(callback);
+}
+
 void EventLoop::setDecoder(std::unique_ptr<FrameDecoder> decoder) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -320,12 +330,33 @@ void EventLoop::handle_client_event(int fd, std::uint32_t revents) {
         return;
     }
 
+    // 输出缓冲从高水位回落到低水位：恢复发送并通知上层。
+    bool              resumed        = false;
+    std::uint64_t     resume_reg_id  = 0;
+
+    if (client->outputPaused() &&
+        client->output_buffer().read_able_bytes() <= client->outputLowWatermark()) {
+        client->setOutputPaused(false);
+        resumed = true;
+
+        const auto registration_id = connectionManager_.get_connection_id(fd);
+
+        if (registration_id.has_value()) {
+            resume_reg_id = *registration_id;
+        }
+    }
+
     // 解码错误或对端关闭时，在输出发送完成后关闭连接。
     // 对端关闭（FIN）即视为断开，触发上层取消在途请求。
     const bool drained = client->output_buffer().read_able_bytes() == 0;
 
     if (drained && (client->decodeFailed() || client->peer_close())) {
         connectionManager_.delete_connection(fd);
+        return;
+    }
+
+    if (resumed && write_resume_callback_) {
+        write_resume_callback_(resume_reg_id);
     }
 }
 
@@ -688,32 +719,34 @@ std::optional<std::uint64_t> EventLoop::getConnectionRegistrationId(int fd) {
     return connectionManager_.get_connection_id(fd);
 }
 
-bool EventLoop::sendByRegistrationId(std::uint64_t registration_id, const std::string& data,
-                                     std::size_t max_output_bytes) {
+EventLoop::SendResult EventLoop::sendByRegistrationId(std::uint64_t registration_id, const std::string& data,
+                                                      std::size_t high_watermark, std::size_t low_watermark) {
     if (!isInLoopThread()) {
         throw std::logic_error("sendByRegistrationId must run in EventLoop thread");
+    }
+
+    if (high_watermark == 0 || low_watermark == 0 || low_watermark >= high_watermark) {
+        return SendResult::Failed;
     }
 
     Connection* connection = connectionManager_.get_connection_by_id(registration_id);
 
     if (connection == nullptr) {
-        return false;
+        return SendResult::NotFound;
     }
+
+    connection->setOutputWatermarks(high_watermark, low_watermark);
 
     Buffer& output = connection->output_buffer();
 
     const std::size_t current_bytes = output.read_able_bytes();
 
+    // 高水位：暂停发送，不关闭连接、不追加数据，等待低水位恢复。
     // 使用减法检查，避免 current_bytes + data.size() 溢出。
-    if (data.size() > max_output_bytes || current_bytes > max_output_bytes - data.size()) {
-        const int fd = connection->fd();
-
-        // 超过输出窗口上限，关闭慢连接。
-        // delete_connection 会触发连接关闭回调，
-        // Serving 随后按 RegistrationId 取消请求。
-        connectionManager_.delete_connection(fd);
-
-        return false;
+    if (connection->outputPaused() || data.size() > high_watermark ||
+        current_bytes > high_watermark - data.size()) {
+        connection->setOutputPaused(true);
+        return SendResult::Backpressure;
     }
 
     output.add_data(data.data(), data.size());
@@ -724,8 +757,22 @@ bool EventLoop::sendByRegistrationId(std::uint64_t registration_id, const std::s
 
         connectionManager_.delete_connection(fd);
 
-        return false;
+        return SendResult::Failed;
     }
 
-    return true;
+    return SendResult::Ok;
+}
+
+void EventLoop::closeConnection(std::uint64_t registration_id) {
+    if (!isInLoopThread()) {
+        throw std::logic_error("closeConnection must run in EventLoop thread");
+    }
+
+    Connection* connection = connectionManager_.get_connection_by_id(registration_id);
+
+    if (connection == nullptr) {
+        return;
+    }
+
+    connectionManager_.delete_connection(connection->fd());
 }

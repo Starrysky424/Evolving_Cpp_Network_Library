@@ -66,6 +66,17 @@ public:
     // 解码失败后不再读取新数据，等待错误响应发送完成后关闭连接。
     bool decodeFailed() const;
 
+    // 网络输出高/低水位与暂停状态。
+    void setOutputWatermarks(std::size_t high, std::size_t low);
+
+    std::size_t outputHighWatermark() const;
+
+    std::size_t outputLowWatermark() const;
+
+    bool outputPaused() const;
+
+    void setOutputPaused(bool paused);
+
 private:
     int fd_;
 
@@ -96,4 +107,10 @@ private:
     bool close_notified_{false};
 
     bool decode_failed_{false};
+
+    std::size_t output_high_watermark_{0};
+
+    std::size_t output_low_watermark_{0};
+
+    bool output_paused_{false};
 };

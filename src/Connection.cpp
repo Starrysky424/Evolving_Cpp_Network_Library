@@ -306,3 +306,24 @@ bool Connection::peer_close() const {
 bool Connection::decodeFailed() const {
     return decode_failed_;
 }
+
+void Connection::setOutputWatermarks(std::size_t high, std::size_t low) {
+    output_high_watermark_ = high;
+    output_low_watermark_  = low;
+}
+
+std::size_t Connection::outputHighWatermark() const {
+    return output_high_watermark_;
+}
+
+std::size_t Connection::outputLowWatermark() const {
+    return output_low_watermark_;
+}
+
+bool Connection::outputPaused() const {
+    return output_paused_;
+}
+
+void Connection::setOutputPaused(bool paused) {
+    output_paused_ = paused;
+}

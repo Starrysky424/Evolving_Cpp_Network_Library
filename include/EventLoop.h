@@ -29,6 +29,16 @@ public:
 
     using ClientDecodeErrorCallback = Connection::DecodeErrorCallback;
 
+    using WriteResumeCallback = std::function<void(std::uint64_t registration_id)>;
+
+    // 网络输出发送结果。
+    enum class SendResult : std::uint8_t {
+        Ok,
+        NotFound,
+        Backpressure,  // 达到高水位，暂停发送；上层应缓存数据等待恢复回调
+        Failed,
+    };
+
     enum class State : std::uint8_t { Created, Running, Stopping, Stopped };
 
     explicit EventLoop(Config& config);
@@ -50,6 +60,9 @@ public:
 
     // 设置解码错误回调，只能在 run() 启动之前调用。
     void set_decode_error_callback(ClientDecodeErrorCallback callback);
+
+    // 设置输出缓冲区从高水位回落到低水位时的恢复回调，只能在 run() 启动之前调用。
+    void set_write_resume_callback(WriteResumeCallback callback);
 
     void setDecoder(std::unique_ptr<FrameDecoder> decoder);
 
@@ -79,10 +92,14 @@ public:
     std::optional<std::uint64_t> getConnectionRegistrationId(int fd);
 
     // 只能在所属 EventLoop 线程调用。
-    // 按 RegistrationId 发送，并限制网络输出 Buffer 的最大待发送字节数。
-    // 返回 false 表示连接不存在、输出上限超出或发送失败。
-    bool sendByRegistrationId(std::uint64_t registration_id, const std::string& data,
-                              std::size_t max_output_bytes);
+    // 按 RegistrationId 发送，使用高/低水位控制输出背压：
+    // - 达到高水位返回 Backpressure，不关闭连接、不追加数据；
+    // - 输出缓冲降到低水位后通过 WriteResumeCallback 通知上层恢复发送。
+    SendResult sendByRegistrationId(std::uint64_t registration_id, const std::string& data,
+                                    std::size_t high_watermark, std::size_t low_watermark);
+
+    // 只能在所属 EventLoop 线程调用。
+    void closeConnection(std::uint64_t registration_id);
 
 private:
     void accept_new_connection();
@@ -119,6 +136,9 @@ private:
 
     // 解码错误回调。
     ClientDecodeErrorCallback decode_error_callback_;
+
+    // 输出背压恢复回调。
+    WriteResumeCallback write_resume_callback_;
 
     TimerQueue timer_queue_;
 
