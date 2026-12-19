@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -17,6 +18,8 @@ public:
     using RegistrationId = std::uint64_t;
 
     using MessageCallback = std::function<void(Connection&, const std::string&)>;
+
+    using DecodeErrorCallback = std::function<void(Connection&, const std::exception_ptr&)>;
 
     using CloseCallback = std::function<void(RegistrationId)>;
 
@@ -46,6 +49,8 @@ public:
 
     void setMessageCallback(MessageCallback callback);
 
+    void setDecodeErrorCallback(DecodeErrorCallback callback);
+
     void setCloseCallback(CloseCallback callback);
 
     // 由 ConnectionManager 调用。
@@ -57,6 +62,9 @@ public:
     void setDecoder(std::unique_ptr<FrameDecoder> decoder);
 
     bool peer_close() const;
+
+    // 解码失败后不再读取新数据，等待错误响应发送完成后关闭连接。
+    bool decodeFailed() const;
 
 private:
     int fd_;
@@ -73,6 +81,8 @@ private:
 
     MessageCallback message_callback_;
 
+    DecodeErrorCallback decode_error_callback_;
+
     std::chrono::steady_clock::time_point last_active_time_;
 
     int recv_buffer_size_;
@@ -84,4 +94,6 @@ private:
     bool peer_close_{false};
 
     bool close_notified_{false};
+
+    bool decode_failed_{false};
 };

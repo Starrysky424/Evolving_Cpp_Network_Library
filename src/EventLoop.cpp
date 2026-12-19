@@ -148,6 +148,16 @@ void EventLoop::set_connection_close_callback(ConnectionCloseCallback callback) 
     connection_close_callback_ = std::move(callback);
 }
 
+void EventLoop::set_decode_error_callback(ClientDecodeErrorCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (state_.load(std::memory_order_acquire) != State::Created) {
+        throw std::logic_error("decode error callback must be configured before run()");
+    }
+
+    decode_error_callback_ = std::move(callback);
+}
+
 void EventLoop::setDecoder(std::unique_ptr<FrameDecoder> decoder) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -202,6 +212,8 @@ void EventLoop::accept_new_connection() {
         //
         // 这里运行在所属 EventLoop 线程中。
         client->setCloseCallback(connection_close_callback_);
+
+        client->setDecodeErrorCallback(decode_error_callback_);
 
         if (decoder_) {
             client->setDecoder(decoder_->clone());
@@ -308,7 +320,11 @@ void EventLoop::handle_client_event(int fd, std::uint32_t revents) {
         return;
     }
 
-    if (client->peer_close() && client->output_buffer().read_able_bytes() == 0) {
+    // 解码错误或对端关闭时，在输出发送完成后关闭连接。
+    // 对端关闭（FIN）即视为断开，触发上层取消在途请求。
+    const bool drained = client->output_buffer().read_able_bytes() == 0;
+
+    if (drained && (client->decodeFailed() || client->peer_close())) {
         connectionManager_.delete_connection(fd);
     }
 }

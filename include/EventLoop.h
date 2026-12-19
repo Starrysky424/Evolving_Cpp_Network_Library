@@ -27,6 +27,8 @@ public:
     // 使用 RegistrationId 标识一次具体的连接注册，避免 fd 复用问题。
     using ConnectionCloseCallback = Connection::CloseCallback;
 
+    using ClientDecodeErrorCallback = Connection::DecodeErrorCallback;
+
     enum class State : std::uint8_t { Created, Running, Stopping, Stopped };
 
     explicit EventLoop(Config& config);
@@ -45,6 +47,9 @@ public:
 
     // 设置连接关闭回调，只能在 run() 启动之前调用。
     void set_connection_close_callback(ConnectionCloseCallback callback);
+
+    // 设置解码错误回调，只能在 run() 启动之前调用。
+    void set_decode_error_callback(ClientDecodeErrorCallback callback);
 
     void setDecoder(std::unique_ptr<FrameDecoder> decoder);
 
@@ -111,6 +116,9 @@ private:
 
     // 新增：连接关闭回调。
     ConnectionCloseCallback connection_close_callback_;
+
+    // 解码错误回调。
+    ClientDecodeErrorCallback decode_error_callback_;
 
     TimerQueue timer_queue_;
 

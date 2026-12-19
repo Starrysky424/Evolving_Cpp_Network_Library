@@ -65,21 +65,44 @@ IOEvent Connection::recv_data() {
 
         std::string message;
 
-        try {
-            while (decode_message(message)) {
+        while (true) {
+            try {
+                if (!decode_message(message)) {
+                    break;
+                }
+            } catch (...) {
+                // 分帧 / 协议解码错误交给上层生成错误响应，
+                // 不再直接静默断开连接。
+                decode_failed_ = true;
+
+                if (decode_error_callback_) {
+                    try {
+                        decode_error_callback_(*this, std::current_exception());
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "Connection(%d) decode error callback failed: %s\n", fd_,
+                                     error.what());
+                    } catch (...) {
+                        std::fprintf(stderr, "Connection(%d) decode error callback failed: unknown exception\n",
+                                     fd_);
+                    }
+                }
+
+                return true;
+            }
+
+            try {
                 message_callback_(*this, message);
                 message.clear();
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "Connection(%d) message processing failed: %s\n", fd_,
+                             error.what());
+
+                return false;
+            } catch (...) {
+                std::fprintf(stderr, "Connection(%d) message processing failed: unknown exception\n", fd_);
+
+                return false;
             }
-        } catch (const std::exception& error) {
-            std::fprintf(stderr, "Connection(%d) message processing failed: %s\n", fd_,
-                         error.what());
-
-            return false;
-        } catch (...) {
-            std::fprintf(stderr, "Connection(%d) message processing failed: unknown exception\n",
-                         fd_);
-
-            return false;
         }
 
         return true;
@@ -111,6 +134,10 @@ IOEvent Connection::recv_data() {
                 return IOEvent::ERROR;
             }
 
+            if (decode_failed_) {
+                break;
+            }
+
             continue;
         }
 
@@ -133,6 +160,10 @@ IOEvent Connection::recv_data() {
         std::perror("recv");
 
         return IOEvent::ERROR;
+    }
+
+    if (decode_failed_) {
+        return received ? IOEvent::DATA : IOEvent::NONE;
     }
 
     if (received) {
@@ -251,6 +282,10 @@ void Connection::setMessageCallback(MessageCallback callback) {
     message_callback_ = std::move(callback);
 }
 
+void Connection::setDecodeErrorCallback(DecodeErrorCallback callback) {
+    decode_error_callback_ = std::move(callback);
+}
+
 void Connection::setCloseCallback(CloseCallback callback) {
     close_callback_ = std::move(callback);
 }
@@ -266,4 +301,8 @@ void Connection::setDecoder(std::unique_ptr<FrameDecoder> decoder) {
 
 bool Connection::peer_close() const {
     return peer_close_;
+}
+
+bool Connection::decodeFailed() const {
+    return decode_failed_;
 }
